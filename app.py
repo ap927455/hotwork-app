@@ -369,7 +369,7 @@ CELL_BOUNDS = {
     "B8M": (88, 405, 191, 447),
     "B7M": (192, 405, 296, 447),
     "B6M": (297, 405, 400, 447),
-    "B5M": (401, 405, 504, 447),
+    "B5M": (403, 408, 500, 445),
     "B1M": (505, 405, 607, 447),
     "B2M": (608, 405, 711, 447),
     "B3M": (712, 405, 812, 447),
@@ -400,14 +400,14 @@ CELL_BOUNDS = {
     "B3B": (712, 529, 812, 562),
     "B4B": (813, 529, 912, 562),
     # Bow
-    "FD": (913, 375, 1005, 447),
-    "F1": (913, 448, 975, 555),
+    "FD": (913, 376, 1002, 447),
+    "F1": (913, 449, 988, 552),
     # Stern
     "PDP": (22, 405, 87, 447),
     "PDU": (22, 448, 87, 487),
-    "RD": (22, 488, 87, 532),
-    "軸架": (80, 528, 140, 560),
-    "SK": (165, 528, 220, 560),
+    "RD": (35, 504, 58, 559),
+    "軸架": (92, 528, 142, 562),
+    "SK": (172, 530, 265, 559),
     # Superstructure 1A
     "1A4": (235, 364, 360, 404),
     "1A3": (361, 364, 492, 404),
@@ -422,24 +422,24 @@ CELL_BOUNDS = {
     "3A3": (364, 278, 488, 319),
     "3A1": (612, 265, 740, 319),
     # Superstructure Top
-    "FN": (366, 218, 412, 277),
-    "4A2": (608, 220, 638, 264),
+    "FN": (366, 218, 415, 277),
+    "4A2": (609, 236, 638, 264),
     "4A1": (640, 220, 715, 264),
     "MAST": (645, 180, 700, 220),
 }
 
 TEXT_BOUNDS = {
-    "1A1": (671, 380, 689, 388),
+    "1A1": (671, 380, 692, 388),
     "1A3": (418, 381, 439, 389),
     "1A4": (288, 380, 309, 388),
-    "2A1": (668, 337, 688, 345),
-    "2A2 P/S": (539, 355, 571, 368),
-    "2A2": (539, 355, 571, 368),
+    "2A1": (668, 337, 690, 345),
+    "2A2 P/S": (531, 357, 575, 368),
+    "2A2": (531, 357, 575, 368),
     "2A3": (418, 337, 439, 346),
     "2A4": (290, 338, 312, 346),
     "3A1": (668, 292, 689, 300),
     "3A3": (419, 296, 440, 304),
-    "4A1": (669, 223, 694, 242),
+    "4A1": (664, 217, 696, 242),
     "4A2": (616, 231, 633, 237),
     "B1B": (546, 541, 567, 550),
     "B1M": (543, 421, 568, 429),
@@ -452,29 +452,29 @@ TEXT_BOUNDS = {
     "B3B": (752, 541, 773, 550),
     "B3M": (748, 416, 773, 424),
     "B3S": (752, 464, 772, 472),
-    "B3T": (753, 505, 771, 513),
-    "B4B": (851, 541, 870, 550),
-    "B4M": (849, 402, 862, 410),
-    "B4S": (852, 464, 870, 472),
-    "B4T": (852, 505, 870, 514),
+    "B3T": (752, 505, 773, 513),
+    "B4B": (851, 541, 873, 550),
+    "B4M": (849, 402, 869, 410),
+    "B4S": (852, 464, 873, 473),
+    "B4T": (852, 505, 874, 514),
     "B5B": (441, 541, 462, 550),
     "B5M": (437, 424, 463, 432),
     "B5S": (442, 464, 462, 472),
-    "B5T": (442, 505, 460, 513),
+    "B5T": (442, 505, 463, 513),
     "B6B": (337, 542, 358, 550),
     "B6M": (335, 424, 361, 432),
     "B6S": (337, 464, 357, 472),
-    "B6T": (337, 505, 355, 513),
+    "B6T": (337, 505, 358, 513),
     "B7M": (232, 421, 257, 430),
     "B7S": (234, 464, 254, 472),
     "B7T": (233, 517, 253, 526),
     "B8M": (126, 421, 151, 430),
     "B8S": (129, 464, 149, 472),
     "B8T": (128, 506, 149, 515),
-    "F1": (930, 498, 955, 512),
-    "FD": (955, 400, 980, 416),
+    "F1": (933, 500, 948, 511),
+    "FD": (962, 406, 976, 414),
     "FN": (386, 243, 399, 251),
-    "MAST": (665, 215, 698, 237),
+    "MAST": (664, 215, 699, 242),
     "PDP": (40, 424, 62, 432),
     "PDU": (40, 481, 63, 489),
     "RD": (39, 518, 53, 526),
@@ -761,60 +761,326 @@ def generate_ship_diagram(
             if vendor not in block_vendors.setdefault(b_key, []):
                 block_vendors[b_key].append(vendor)
 
-    def layout_row(v_list, target_w, max_bh: float = 99.0):
-        sizes = [11, 10, 9.5, 9, 8.5, 8, 7.5, 7]
-        widths = []
-        tot = 0
-        for f_sz in sizes:
-            f = get_system_font(f_sz)
-            px = 3 if f_sz >= 10 else 2
-            gap = 2 if len(v_list) > 2 else 3
-            th = f.getbbox("良")[3] - f.getbbox("良")[1]
-            bh = th + 2
-            widths = [f.getbbox(v)[2] - f.getbbox(v)[0] + px * 2 for v in v_list]
-            tot = sum(widths) + (len(v_list) - 1) * gap
-            if (tot <= target_w and bh <= max_bh) or f_sz == sizes[-1]:
-                return f, f_sz, widths, tot, gap, px, bh
-        f7 = get_system_font(7)
-        bh7 = (f7.getbbox("良")[3] - f7.getbbox("良")[1]) + 2
-        return f7, 7, widths, tot, 2, 2, bh7
+    # 建立灰階像素檢測底圖，用於毫秒級精確避讓藍色船體格線、斜角外板與黑色船段字樣
+    gray_template = base_img.convert("L")
+    gw, gh = gray_template.size
 
-    def draw_stacked_in_wing(v_sublist, wx1, wx2, wy1, wy2):
-        """在船段文字左右兩側寬敞翼區繪製 1~2 排廠商標籤，完全避開中間船段字樣與外框線。"""
-        if not v_sublist:
-            return
-        w_avail = max(12, wx2 - wx1)
-        h_avail = max(10, wy2 - wy1)
-        if len(v_sublist) == 1:
-            f, _, widths, tot, _, px, bh = layout_row(v_sublist, w_avail, h_avail)
-            bw = min(widths[0], w_avail)
-            bx = wx1 + (w_avail - bw) / 2
-            by = wy1 + (h_avail - bh) / 2
-            draw_vendor_badge(draw, bx, by, bx + bw, by + bh, v_sublist[0], f, px, 1)
+    candidate_sizes = [14, 13, 12, 11, 10.5, 10, 9.5, 9, 8.5, 8, 7.5, 7]
+    font_cache = {sz: get_system_font(sz) for sz in candidate_sizes}
+
+    def _measure_badges(v_list: List[str], f_sz: float):
+        f = font_cache[f_sz]
+        px = 2
+        py = 2 if f_sz >= 12 else 1
+        th = max(f.getbbox("良")[3] - f.getbbox("良")[1], 1)
+        bh = th + py * 2
+        w_map = {
+            v: (f.getbbox(v)[2] - f.getbbox(v)[0]) + px * 2 for v in v_list
+        }
+        return f, px, py, bh, w_map
+
+    def _is_box_clean(
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        c_box: Tuple[int, int, int, int],
+        t_box: Tuple[int, int, int, int],
+        strict_pixel: bool = True,
+    ) -> bool:
+        c_xmin, c_ymin, c_xmax, c_ymax = c_box
+        t_xmin, t_ymin, t_xmax, t_ymax = t_box
+        # 1. 嚴格在船段格子內部（保留 1.5px 安全邊距）
+        if (
+            x1 < c_xmin + 1.5
+            or y1 < c_ymin + 1.5
+            or x2 > c_xmax - 1.5
+            or y2 > c_ymax - 1.5
+        ):
+            return False
+        # 2. 嚴格不與船段名稱文字重疊（保留 1.5px 呼吸空間）
+        if (
+            x1 < t_xmax + 1.5
+            and x2 > t_xmin - 1.5
+            and y1 < t_ymax + 1.5
+            and y2 > t_ymin - 1.5
+        ):
+            return False
+        # 3. 像素級碰撞檢查：避開所有斜向船體藍線與不規則凹角
+        if strict_pixel:
+            ix1 = max(0, int(math.floor(x1)))
+            iy1 = max(0, int(math.floor(y1)))
+            ix2 = min(gw, int(math.ceil(x2)))
+            iy2 = min(gh, int(math.ceil(y2)))
+            if ix2 <= ix1 or iy2 <= iy1:
+                return False
+            if gray_template.crop((ix1, iy1, ix2, iy2)).getextrema()[0] < 215:
+                return False
+            px1 = max(0, ix1 - 1)
+            py1 = max(0, iy1 - 1)
+            px2 = min(gw, ix2 + 1)
+            py2 = min(gh, iy2 + 1)
+            if gray_template.crop((px1, py1, px2, py2)).getextrema()[0] < 175:
+                return False
+        return True
+
+    def _layout_in_zone(
+        v_sub: List[str],
+        zx1: float,
+        zy1: float,
+        zx2: float,
+        zy2: float,
+        w_map: Dict[str, float],
+        bh: float,
+        f_sz: float,
+        rows_cnt: int,
+        c_box: Tuple[int, int, int, int],
+        t_box: Tuple[int, int, int, int],
+        strict_pixel: bool = True,
+    ) -> List[Tuple[str, float, float, float, float]]:
+        """在指定空白子區域內嘗試置中及微幅避讓斜線擺放，回傳一組無碰撞標籤座標。"""
+        if not v_sub or zx2 - zx1 < 10 or zy2 - zy1 < bh:
+            return []
+        h_gap = 3 if f_sz >= 11 else 2
+        v_gap = 2
+        if rows_cnt == 1 or len(v_sub) == 1:
+            row_groups = [v_sub]
         else:
-            # 2 家以上在同翼時上下雙層排列
-            mid = (len(v_sublist) + 1) // 2
-            sub_rows = [v_sublist[:mid], v_sublist[mid:]]
-            slot_h = (h_avail - 2) / 2
-            for s_idx, sr in enumerate(sub_rows):
-                f, _, widths, tot, gap, px, bh = layout_row(sr, w_avail, slot_h)
-                sy = wy1 + s_idx * (slot_h + 2) + max(0, (slot_h - bh) / 2)
-                sx = max(wx1, wx1 + (w_avail - tot) / 2)
-                cur_x = sx
-                for i_v, vn in enumerate(sr):
-                    bw = widths[i_v]
-                    draw_vendor_badge(
-                        draw, cur_x, sy, min(wx2, cur_x + bw), sy + bh, vn, f, px, 1
-                    )
-                    cur_x += bw + gap
+            mid = (len(v_sub) + 1) // 2
+            row_groups = [v_sub[:mid], v_sub[mid:]]
 
-    row_b_blocks = {"B6B", "B5B", "B1B", "B2B", "B3B", "B4B"}
+        actual_rows = len(row_groups)
+        tot_h = actual_rows * bh + (actual_rows - 1) * v_gap
+        if tot_h > (zy2 - zy1) + 0.5:
+            return []
+
+        row_widths = []
+        for rg in row_groups:
+            rw = sum(w_map[v] for v in rg) + (len(rg) - 1) * h_gap
+            if rw > (zx2 - zx1) + 0.5:
+                return []
+            row_widths.append(rw)
+
+        max_rw = max(row_widths)
+        slack_x = max(0.0, (zx2 - zx1) - max_rw)
+        slack_y = max(0.0, (zy2 - zy1) - tot_h)
+
+        # 優先維持垂直正中央 (ry=0.5) 並微調水平位置，其次才微調垂直位置，確保左右雙翼對齊美觀
+        anchor_ratios = [
+            (0.5, 0.5),
+            (0.75, 0.5),
+            (0.25, 0.5),
+            (0.95, 0.5),
+            (0.05, 0.5),
+            (0.5, 0.3),
+            (0.5, 0.7),
+            (0.85, 0.3),
+            (0.15, 0.3),
+            (0.85, 0.7),
+            (0.15, 0.7),
+        ]
+        for rx, ry in anchor_ratios:
+            base_y = zy1 + slack_y * ry
+            placed = []
+            ok = True
+            for r_i, rg in enumerate(row_groups):
+                rw = row_widths[r_i]
+                row_slack_x = max(0.0, (zx2 - zx1) - rw)
+                cur_x = zx1 + row_slack_x * rx
+                cur_y = base_y + r_i * (bh + v_gap)
+                for v in rg:
+                    bw = w_map[v]
+                    if not _is_box_clean(
+                        cur_x,
+                        cur_y,
+                        cur_x + bw,
+                        cur_y + bh,
+                        c_box,
+                        t_box,
+                        strict_pixel=strict_pixel,
+                    ):
+                        ok = False
+                        break
+                    placed.append((v, cur_x, cur_y, cur_x + bw, cur_y + bh))
+                    cur_x += bw + h_gap
+                if not ok:
+                    break
+            if ok and len(placed) == len(v_sub):
+                return placed
+        return []
+
+    def _solve_block_placement(
+        block_key: str,
+        vendors: List[str],
+        c_box: Tuple[int, int, int, int],
+        t_box: Tuple[int, int, int, int],
+    ):
+        """
+        智慧字體最大化排版求解器：
+        由最大字體 (14pt) 往下搜尋，對每個字號自動測試「船段名稱左右兩側翼區」、
+        「上下開闊區」與「多區組合」，在 100% 不遮擋船段名稱且不壓線的前提下，
+        自動選出能讓廠商字體最大、最清晰好讀的最佳位置！
+        """
+        c_xmin, c_ymin, c_xmax, c_ymax = c_box
+        t_xmin, t_ymin, t_xmax, t_ymax = t_box
+
+        # B4M 右上角有甲板凹槽，限制右界不超過 888 以免誤入船外空白
+        eff_xmax = 888 if block_key == "B4M" else c_xmax
+        # F1 上半部最寬可達 982，下半部收窄，限制上半區安全右界避免越過斜線至船外
+        if block_key == "F1":
+            eff_xmax = 980
+
+        eff_c_box = (c_xmin, c_ymin, eff_xmax, c_ymax)
+        cx1, cy1, cx2, cy2 = (
+            c_xmin + 1.5,
+            c_ymin + 1.5,
+            eff_xmax - 1.5,
+            c_ymax - 1.5,
+        )
+        tx1, ty1, tx2, ty2 = (
+            t_xmin - 1.5,
+            t_ymin - 1.5,
+            t_xmax + 1.5,
+            t_ymax + 1.5,
+        )
+
+        left_z = (cx1, cy1, tx1, cy2)
+        right_z = (tx2, cy1, cx2, cy2)
+        above_z = (cx1, cy1, cx2, min(ty1, 497) if block_key == "F1" else ty1)
+        below_z = (cx1, ty2, cx2, cy2)
+        if block_key == "F1":
+            below_z = (cx1, ty2, 956, cy2)
+
+        n = len(vendors)
+
+        for strict_mode in (True, False):
+            for f_sz in candidate_sizes:
+                f, px, py, bh, w_map = _measure_badges(vendors, f_sz)
+
+                def try_zone(v_sub, z, rows=1):
+                    return _layout_in_zone(
+                        v_sub,
+                        z[0],
+                        z[1],
+                        z[2],
+                        z[3],
+                        w_map,
+                        bh,
+                        f_sz,
+                        rows,
+                        eff_c_box,
+                        t_box,
+                        strict_pixel=strict_mode,
+                    )
+
+                if n == 1:
+                    # 1 家廠商：優先放船段名稱旁邊（左翼/右翼）或高挑上下區，誰能塞下最大字號誰勝出！
+                    for z in (left_z, right_z, above_z, below_z):
+                        res = try_zone(vendors, z, rows=1)
+                        if res:
+                            return f, px, py, res
+
+                elif n == 2:
+                    # 2 家廠商：優先「左一、右一」對稱夾在船段名稱兩側，字體最大最美觀！
+                    r_l = try_zone([vendors[0]], left_z, rows=1)
+                    r_r = try_zone([vendors[1]], right_z, rows=1)
+                    if r_l and r_r:
+                        return f, px, py, r_l + r_r
+
+                    for z, r_cnt in (
+                        (above_z, 2),
+                        (below_z, 2),
+                        (below_z, 1),
+                        (above_z, 1),
+                        (right_z, 2),
+                        (left_z, 2),
+                    ):
+                        res = try_zone(vendors, z, rows=r_cnt)
+                        if res:
+                            return f, px, py, res
+
+                elif n == 3:
+                    # 3 家廠商：優先「左翼雙層 + 右翼單層」（或反之），讓 3 家都能維持大字體！
+                    r_l2 = try_zone(vendors[:2], left_z, rows=2)
+                    r_r1 = try_zone([vendors[2]], right_z, rows=1)
+                    if r_l2 and r_r1:
+                        return f, px, py, r_l2 + r_r1
+
+                    r_l1 = try_zone([vendors[0]], left_z, rows=1)
+                    r_r2 = try_zone(vendors[1:], right_z, rows=2)
+                    if r_l1 and r_r2:
+                        return f, px, py, r_l1 + r_r2
+
+                    # 或 左一 + 右一 + 下方一（品字形環繞，需確認互不重疊）
+                    for third_z in (below_z, above_z):
+                        r_3 = try_zone([vendors[2]], third_z, rows=1)
+                        if r_l1 and r_r1 and r_3:
+                            cand = r_l1 + r_r1 + r_3
+                            overlap = False
+                            for i in range(len(cand)):
+                                for j in range(i + 1, len(cand)):
+                                    if (
+                                        cand[i][1] - 1.5 < cand[j][3]
+                                        and cand[i][3] + 1.5 > cand[j][1]
+                                        and cand[i][2] - 1.5 < cand[j][4]
+                                        and cand[i][4] + 1.5 > cand[j][2]
+                                    ):
+                                        overlap = True
+                            if not overlap:
+                                return f, px, py, cand
+
+                    for z, r_cnt in (
+                        (below_z, 2),
+                        (above_z, 2),
+                        (below_z, 1),
+                        (above_z, 1),
+                    ):
+                        res = try_zone(vendors, z, rows=r_cnt)
+                        if res:
+                            return f, px, py, res
+
+                else:
+                    # 4 家以上廠商：優先左右雙翼各雙層對稱排列，或上下分層排列
+                    mid = (n + 1) // 2
+                    r_lm = try_zone(vendors[:mid], left_z, rows=2)
+                    r_rm = try_zone(vendors[mid:], right_z, rows=2)
+                    if r_lm and r_rm:
+                        return f, px, py, r_lm + r_rm
+
+                    r_top = try_zone(vendors[:mid], above_z, rows=1)
+                    r_bot = try_zone(vendors[mid:], below_z, rows=1)
+                    if r_top and r_bot:
+                        return f, px, py, r_top + r_bot
+
+                    for z, r_cnt in (
+                        (below_z, 2),
+                        (above_z, 2),
+                        (below_z, 1),
+                        (above_z, 1),
+                    ):
+                        res = try_zone(vendors, z, rows=r_cnt)
+                        if res:
+                            return f, px, py, res
+
+        # 極端超多廠商兜底（7pt 強制單排縮放於文字下方或上方）
+        f7, px7, py7, bh7, w7 = _measure_badges(vendors, 7)
+        tot7 = sum(w7[v] for v in vendors) + (n - 1) * 2
+        sx = max(cx1, (cx1 + cx2 - tot7) / 2)
+        sy = ty2 if (cy2 - ty2) >= (ty1 - cy1) else cy1
+        fallback_placed = []
+        cur_x = sx
+        for v in vendors:
+            bw = w7[v]
+            fallback_placed.append((v, cur_x, sy, cur_x + bw, sy + bh7))
+            cur_x += bw + 2
+        return f7, px7, py7, fallback_placed
 
     for block_key, vendors in block_vendors.items():
         if block_key not in CELL_BOUNDS:
             continue
-        c_xmin, c_ymin, c_xmax, c_ymax = CELL_BOUNDS[block_key]
-        t_xmin, t_ymin, t_xmax, t_ymax = TEXT_BOUNDS.get(
+        c_box = CELL_BOUNDS[block_key]
+        c_xmin, c_ymin, c_xmax, c_ymax = c_box
+        t_box = TEXT_BOUNDS.get(
             block_key,
             (
                 (c_xmin + c_xmax) // 2 - 10,
@@ -824,134 +1090,13 @@ def generate_ship_diagram(
             ),
         )
 
-        # 📌 船底 B 排 (B6B, B5B, B1B, B2B, B3B, B4B) 高度僅 33px 且文字居中，
-        # 改為「文字左右雙翼避讓排版」，徹底杜絕遮擋 B3B / B4B 等船段名稱！
-        if block_key in row_b_blocks:
-            wy1 = c_ymin + 2
-            wy2 = c_ymax - 2
-            left_x1, left_x2 = c_xmin + 3, t_xmin - 3
-            right_x1, right_x2 = t_xmax + 3, c_xmax - 3
-
-            if block_key == "B6B":
-                # B6B 左下有船底斜線，優先擺放於右側平坦翼區 [361, 398]
-                if len(vendors) == 1:
-                    draw_stacked_in_wing(vendors, right_x1, right_x2, wy1, wy2)
-                else:
-                    # 右側為主，左側僅用上半部避開斜線
-                    draw_stacked_in_wing(vendors[:2], right_x1, right_x2, wy1, wy2)
-                    if len(vendors) > 2:
-                        draw_stacked_in_wing(
-                            vendors[2:], left_x1 + 3, left_x2, wy1, wy1 + 13
-                        )
-            else:
-                if len(vendors) == 1:
-                    draw_stacked_in_wing(vendors, left_x1, left_x2, wy1, wy2)
-                elif len(vendors) == 2:
-                    draw_stacked_in_wing([vendors[0]], left_x1, left_x2, wy1, wy2)
-                    draw_stacked_in_wing([vendors[1]], right_x1, right_x2, wy1, wy2)
-                else:
-                    mid = (len(vendors) + 1) // 2
-                    draw_stacked_in_wing(vendors[:mid], left_x1, left_x2, wy1, wy2)
-                    draw_stacked_in_wing(vendors[mid:], right_x1, right_x2, wy1, wy2)
-            continue
-
-        safe_left = c_xmin + 2
-        safe_right = c_xmax - 2
-        safe_width = safe_right - safe_left
-
-        # 特殊形狀區塊專屬安全定位 (避開斜角與邊界)
-        if block_key == "F1":
-            # F1 上半部寬敞空間 y in [466, 496]，寬度 64px，絕不壓斜線且絕不跨入 B4T
-            safe_top = 466
-            safe_bottom = 496
-            safe_left = 916
-            safe_right = 980
-            safe_width = safe_right - safe_left
-            space_mode = "custom_box"
-            avail_h = safe_bottom - safe_top
-        elif block_key == "FD":
-            safe_top = 416
-            safe_bottom = 445
-            safe_left = 916
-            safe_right = 985
-            safe_width = safe_right - safe_left
-            space_mode = "custom_box"
-            avail_h = safe_bottom - safe_top
-        elif block_key == "B4M":
-            safe_right = 888
-            safe_width = safe_right - safe_left
-            space_mode = "below"
-            avail_h = (c_ymax - 2) - (t_ymax + 2)
-        elif block_key == "SK":
-            safe_left = 174
-            safe_width = safe_right - safe_left
-            space_mode = "above"
-            avail_h = (t_ymin - 2) - (c_ymin + 2)
-        elif block_key == "1A1":
-            space_mode = "below"
-            avail_h = (c_ymax - 2) - (t_ymax + 2)
-        elif block_key == "B7T":
-            # B7T 文字偏下，廠商標籤置於文字上方，絕不遮字
-            space_mode = "above"
-            avail_h = (t_ymin - 2) - (c_ymin + 2)
-        else:
-            space_below = (c_ymax - 2) - (t_ymax + 2)
-            space_above = (t_ymin - 2) - (c_ymin + 2)
-            if space_below >= 10:
-                space_mode = "below"
-                avail_h = space_below
-            else:
-                space_mode = "above"
-                avail_h = space_above
-
-        num_vendors = len(vendors)
-
-        # 若大型或多廠商船段 (如 FD 聚集 3~4 家廠商)，自動以雙排佈局整齊排列
-        if block_key == "FD" and num_vendors >= 3:
-            mid = (num_vendors + 1) // 2
-            rows = [vendors[:mid], vendors[mid:]]
-            row_y = [safe_top, safe_top + 14]
-            for r_idx, r_vendors in enumerate(rows):
-                f, f_sz, widths, tot, gap, px, bh = layout_row(
-                    r_vendors, safe_width, 13
-                )
-                sx = (safe_left + safe_right) / 2 - tot / 2
-                sx = max(safe_left, min(sx, safe_right - tot))
-                cur_x = sx
-                by1 = row_y[r_idx]
-                for idx, vname in enumerate(r_vendors):
-                    bw = widths[idx]
-                    draw_vendor_badge(
-                        draw, cur_x, by1, cur_x + bw, by1 + bh, vname, f, px, 1
-                    )
-                    cur_x += bw + gap
-            continue
-
-        # 單排自動縮放字體排列（同時約束寬度與可用高度，絕不壓線或壓字）
-        f, f_sz, widths, tot, gap, px, bh = layout_row(vendors, safe_width, avail_h)
-
-        if space_mode == "custom_box":
-            by1 = (safe_top + safe_bottom) / 2 - bh / 2
-        elif space_mode == "below":
-            avail_y1 = t_ymax + 2
-            avail_y2 = c_ymax - 2
-            by1 = (avail_y1 + avail_y2) / 2 - bh / 2
-            by1 = max(avail_y1, min(by1, avail_y2 - bh))
-        else:
-            avail_y1 = c_ymin + 2
-            avail_y2 = t_ymin - 2
-            by1 = (avail_y1 + avail_y2) / 2 - bh / 2
-            by1 = max(avail_y1, min(by1, avail_y2 - bh))
-
-        sx = (safe_left + safe_right) / 2 - tot / 2
-        sx = max(safe_left, min(sx, safe_right - tot))
-        cur_x = sx
-        for idx, vname in enumerate(vendors):
-            bw = widths[idx]
+        f_chosen, px_chosen, py_chosen, placements = _solve_block_placement(
+            block_key, vendors, c_box, t_box
+        )
+        for vname, bx1, by1, bx2, by2 in placements:
             draw_vendor_badge(
-                draw, cur_x, by1, cur_x + bw, by1 + bh, vname, f, px, 1
+                draw, bx1, by1, bx2, by2, vname, f_chosen, px_chosen, py_chosen
             )
-            cur_x += bw + gap
 
     final_img = Image.alpha_composite(base_img, overlay).convert("RGB")
     return final_img
