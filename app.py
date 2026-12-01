@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 import difflib
 import gc
 import io
@@ -43,13 +45,28 @@ os.makedirs(TASKS_DIR, exist_ok=True)
 os.makedirs(TEMPLATES_DIR, exist_ok=True)
 os.makedirs(STAGING_BASE_DIR, exist_ok=True)
 
-# 嚴選具備超高免費配額 (RPD/RPM) 與超低延遲的極速模型 (徹底排除易觸發 20 RPD 限額之模型)
+# 台灣標準時區 (UTC+8)，避免雲端伺服器 UTC 時差導致日期少一天
+TW_TZ = timezone(timedelta(hours=8))
+
+
+def get_taiwan_now() -> datetime:
+    return datetime.now(TW_TZ)
+
+
+# 高精準與極速兼備之最新模型清單 (支援無縫降級備援)
 SAFE_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
 ]
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+MODEL_LABELS = {
+    "gemini-3.8-flash": "🚀 gemini-3.8-flash（推薦：最新高精準手寫辨識 + 低延遲）",
+    "gemini-3.6-flash": "⚡ gemini-3.6-flash（高速高精準平衡版）",
+    "gemini-3.5-flash-lite": "💨 gemini-3.5-flash-lite（極速輕量・超高免費額度）",
+    "gemini-flash-lite-latest": "🔄 gemini-flash-lite-latest（自動最新輕量版）",
+}
+DEFAULT_MODEL = "gemini-3.8-flash"
 
 # 頁面配置
 st.set_page_config(
@@ -61,54 +78,286 @@ st.set_page_config(
 
 st.title("🔥 造船廠動火管制表手寫 AI 辨識與船段圖自動生成系統")
 st.caption(
-    "⚡ 支援手機分批累加上傳、伺服器極速辨識 (14張相片約10秒完成) 與 **J418/J419 船段圖自動標示**"
+    "⚡ 支援手機分批累加上傳、雙批次平行極速辨識、廠商固定班底智慧學習與 **J418/J419 船段圖自動標示**"
 )
 
 # ------------------------------------------------------------------
-# 📌 AI 自動學習記憶系統 (手動編輯後持久化記憶，供後續辨識與校正優先使用)
+# 📌 AI 自動學習記憶系統 (伺服器磁碟 + 瀏覽器 localStorage 雙向永久同步)
 # ------------------------------------------------------------------
-LEARNED_MEMORY_FILE = os.path.join(TASKS_DIR, "learned_memory.json")
+LEARNED_MEMORY_FILE = os.path.join(BASE_DIR, "learned_memory.json")
+LEGACY_MEMORY_FILE = os.path.join(TASKS_DIR, "learned_memory.json")
+_MEM_LOCK = threading.Lock()
 
 
-def load_learned_memory() -> dict:
-    default_mem = {
+def _empty_memory() -> dict:
+    return {
         "custom_vendors": [],
         "worker_roster": [],
         "watcher_roster": [],
+        "vendor_workers": {},
+        "vendor_watchers": {},
         "confusion_hints": [],
         "corrections_count": 0,
+        "updated_ts": 0.0,
+        "reset_ts": 0.0,
     }
+
+
+def _sanitize_memory(data: Any) -> dict:
+    base = _empty_memory()
+    if not isinstance(data, dict):
+        return base
+
+    def _clean_str_list(items: Any) -> List[str]:
+        out = []
+        for x in items or []:
+            s = str(x).strip()
+            if s and s not in out:
+                out.append(s)
+        return out
+
+    def _clean_crew_map(raw_map: Any) -> Dict[str, List[str]]:
+        out: Dict[str, List[str]] = {}
+        if isinstance(raw_map, dict):
+            for k, vals in raw_map.items():
+                vk = str(k).strip()
+                if vk and isinstance(vals, list):
+                    cleaned_vals = _clean_str_list(vals)
+                    if cleaned_vals:
+                        out[vk] = cleaned_vals
+        return out
+
+    hints_clean = []
+    for h in data.get("confusion_hints", []) or []:
+        if isinstance(h, dict):
+            f_str = str(h.get("field", "")).strip()
+            m_str = str(h.get("misread", "")).strip()
+            a_str = str(h.get("actual", "")).strip()
+            if f_str and m_str and a_str and m_str != a_str:
+                hints_clean = [
+                    x for x in hints_clean
+                    if not (
+                        x["field"] == f_str
+                        and x["misread"] == m_str
+                        and x["actual"] == a_str
+                    )
+                ]
+                hints_clean.append(
+                    {"field": f_str, "misread": m_str, "actual": a_str}
+                )
+
+    return {
+        "custom_vendors": _clean_str_list(data.get("custom_vendors", [])),
+        "worker_roster": _clean_str_list(data.get("worker_roster", [])),
+        "watcher_roster": _clean_str_list(data.get("watcher_roster", [])),
+        "vendor_workers": _clean_crew_map(data.get("vendor_workers", {})),
+        "vendor_watchers": _clean_crew_map(data.get("vendor_watchers", {})),
+        "confusion_hints": hints_clean[-30:],
+        "corrections_count": int(data.get("corrections_count", 0) or 0),
+        "updated_ts": float(data.get("updated_ts", 0.0) or 0.0),
+        "reset_ts": float(data.get("reset_ts", 0.0) or 0.0),
+    }
+
+
+def merge_learned_memories(mem_a: dict, mem_b: dict) -> dict:
+    """安全合併伺服器與瀏覽器端記憶，確保雲端休眠重啟或重新整理後記憶永遠不遺失。"""
+    a = _sanitize_memory(mem_a)
+    b = _sanitize_memory(mem_b)
+
+    # 若其中一方曾執行「清空重置」且時間晚於另一方最後更新，則以較新方為準
+    if a["reset_ts"] > 0 and a["reset_ts"] >= b["updated_ts"]:
+        return a
+    if b["reset_ts"] > 0 and b["reset_ts"] >= a["updated_ts"]:
+        return b
+
+    merged = _empty_memory()
+    for key in ("custom_vendors", "worker_roster", "watcher_roster"):
+        combined = list(a[key])
+        for item in b[key]:
+            if item not in combined:
+                combined.append(item)
+        merged[key] = combined
+
+    for map_key in ("vendor_workers", "vendor_watchers"):
+        cmap: Dict[str, List[str]] = {}
+        for src in (a[map_key], b[map_key]):
+            for vk, persons in src.items():
+                lst = cmap.setdefault(vk, [])
+                for p in persons:
+                    if p not in lst:
+                        lst.append(p)
+        merged[map_key] = cmap
+
+    hints = list(a["confusion_hints"])
+    for h in b["confusion_hints"]:
+        if not any(
+            x["field"] == h["field"]
+            and x["misread"] == h["misread"]
+            and x["actual"] == h["actual"]
+            for x in hints
+        ):
+            hints.append(h)
+    merged["confusion_hints"] = hints[-30:]
+    merged["corrections_count"] = max(a["corrections_count"], b["corrections_count"])
+    merged["updated_ts"] = max(a["updated_ts"], b["updated_ts"])
+    merged["reset_ts"] = max(a["reset_ts"], b["reset_ts"])
+    return merged
+
+
+def _write_memory_file(mem: dict):
+    with _MEM_LOCK:
+        try:
+            tmp_path = LEARNED_MEMORY_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(mem, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, LEARNED_MEMORY_FILE)
+        except Exception:
+            pass
+
+
+def load_learned_memory() -> dict:
+    disk_mem = _empty_memory()
     if os.path.exists(LEARNED_MEMORY_FILE):
         try:
             with open(LEARNED_MEMORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return {
-                    "custom_vendors": list(data.get("custom_vendors", [])),
-                    "worker_roster": list(data.get("worker_roster", [])),
-                    "watcher_roster": list(data.get("watcher_roster", [])),
-                    "confusion_hints": list(data.get("confusion_hints", [])),
-                    "corrections_count": int(data.get("corrections_count", 0)),
-                }
+                disk_mem = _sanitize_memory(json.load(f))
         except Exception:
             pass
-    return default_mem
+
+    # 相容遷移舊路徑 tasks_storage/learned_memory.json
+    if os.path.exists(LEGACY_MEMORY_FILE):
+        try:
+            with open(LEGACY_MEMORY_FILE, "r", encoding="utf-8") as f:
+                legacy_mem = _sanitize_memory(json.load(f))
+            disk_mem = merge_learned_memories(disk_mem, legacy_mem)
+            if disk_mem["updated_ts"] == 0.0 and (
+                disk_mem["custom_vendors"]
+                or disk_mem["worker_roster"]
+                or disk_mem["watcher_roster"]
+                or disk_mem["confusion_hints"]
+            ):
+                disk_mem["updated_ts"] = time.time()
+            _write_memory_file(disk_mem)
+            os.remove(LEGACY_MEMORY_FILE)
+        except Exception:
+            pass
+
+    return disk_mem
 
 
 def save_learned_memory(mem: dict):
+    clean = _sanitize_memory(mem)
+    clean["updated_ts"] = time.time()
+    _write_memory_file(clean)
     try:
-        with open(LEARNED_MEMORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(mem, f, ensure_ascii=False, indent=2)
+        st.session_state["_cached_learned_memory"] = clean
     except Exception:
         pass
 
 
 def reset_learned_memory():
-    if os.path.exists(LEARNED_MEMORY_FILE):
+    now_ts = time.time()
+    empty = _empty_memory()
+    empty["reset_ts"] = now_ts
+    empty["updated_ts"] = now_ts
+    _write_memory_file(empty)
+    if os.path.exists(LEGACY_MEMORY_FILE):
         try:
-            os.remove(LEARNED_MEMORY_FILE)
+            os.remove(LEGACY_MEMORY_FILE)
         except Exception:
             pass
+    try:
+        st.session_state["_cached_learned_memory"] = empty
+    except Exception:
+        pass
+
+
+# 註冊瀏覽器端 localStorage 雙向自動備份元件（防範雲端伺服器休眠重啟或重新整理遺失記憶）
+_BROWSER_MEM_SYNC_COMPONENT = None
+if hasattr(st, "components") and hasattr(st.components, "v2"):
+    try:
+        _BROWSER_MEM_SYNC_COMPONENT = st.components.v2.component(
+            "hotwork_memory_localstorage_sync",
+            html="",
+            css=":host { display: none !important; height: 0 !important; }",
+            js="""
+            export default function ({ data, setTriggerValue }) {
+              try {
+                const STORAGE_KEY = "hotwork_ai_learned_memory_v2";
+                const serverMem = data?.server_mem;
+                if (!serverMem) return;
+
+                const rawLocal = window.localStorage.getItem(STORAGE_KEY);
+                if (!rawLocal) {
+                  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(serverMem));
+                  return;
+                }
+
+                const localMem = JSON.parse(rawLocal);
+                const sReset = Number(serverMem.reset_ts || 0);
+                const sUpdated = Number(serverMem.updated_ts || 0);
+                const lUpdated = Number(localMem.updated_ts || 0);
+
+                if (sReset > 0 && sReset >= lUpdated) {
+                  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(serverMem));
+                  return;
+                }
+
+                const hasMissingItems = (lArr, sArr) =>
+                  Array.isArray(lArr) && lArr.some((x) => !(sArr || []).includes(x));
+                const hasMissingMapItems = (lMap, sMap) => {
+                  if (!lMap || typeof lMap !== "object") return false;
+                  for (const [k, vals] of Object.entries(lMap)) {
+                    if (Array.isArray(vals)) {
+                      const sVals = (sMap && sMap[k]) || [];
+                      if (vals.some((v) => !sVals.includes(v))) return true;
+                    }
+                  }
+                  return false;
+                };
+
+                const localHasMissing =
+                  (lUpdated > sUpdated && lUpdated > sReset) ||
+                  hasMissingItems(localMem.custom_vendors, serverMem.custom_vendors) ||
+                  hasMissingItems(localMem.worker_roster, serverMem.worker_roster) ||
+                  hasMissingItems(localMem.watcher_roster, serverMem.watcher_roster) ||
+                  hasMissingMapItems(localMem.vendor_workers, serverMem.vendor_workers) ||
+                  hasMissingMapItems(localMem.vendor_watchers, serverMem.vendor_watchers);
+
+                if (localHasMissing && lUpdated > sReset) {
+                  const sig = JSON.stringify(localMem);
+                  if (window.__hotworkLastRestoredSig !== sig) {
+                    window.__hotworkLastRestoredSig = sig;
+                    setTriggerValue("restored_mem", localMem);
+                  }
+                } else {
+                  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(serverMem));
+                }
+              } catch (err) {
+                // Ignore browser privacy mode storage errors
+              }
+            }
+            """,
+        )
+    except Exception:
+        _BROWSER_MEM_SYNC_COMPONENT = None
+
+
+def _handle_browser_memory_restore():
+    bridge_state = st.session_state.get("_mem_sync_bridge")
+    if not bridge_state:
+        return
+    restored = None
+    if isinstance(bridge_state, dict):
+        restored = bridge_state.get("restored_mem")
+    else:
+        restored = getattr(bridge_state, "restored_mem", None)
+    if isinstance(restored, dict):
+        server_curr = load_learned_memory()
+        merged = merge_learned_memories(server_curr, restored)
+        merged["updated_ts"] = max(time.time(), merged.get("updated_ts", 0.0) + 0.001)
+        _write_memory_file(merged)
+        st.session_state["_cached_learned_memory"] = merged
 
 
 # ------------------------------------------------------------------
@@ -273,7 +522,7 @@ DWG_TO_BLOCK_MAP = {
 PRIMARY_VENDORS = [
     "啟進", "佰億", "良擅", "永一", "日順安",
     "勛發", "安勝", "放樣課", "偉勝", "堃翊",
-    "興聯泰", "盛泰", "晉航", "廣通"
+    "興聯泰", "盛泰", "晉航", "廣通", "鈺承", "億得"
 ]
 
 # 常用動火人員與監火人員基準名單
@@ -381,10 +630,17 @@ def extract_all_block_keys(raw_loc: str) -> List[str]:
 
 
 def extract_permit_date(records: List[Dict[str, Any]] = None) -> str:
-    """自動產生民國紀年格式之當日日期 (如 115 年 10 月 13 日)。"""
-    now = time.localtime()
-    roc_year = now.tm_year - 1911
-    return f"{roc_year} 年 {now.tm_mon} 月 {now.tm_mday} 日"
+    """自動產生台灣時區民國紀年格式之當日日期 (如 115 年 12 月 1 日)。"""
+    now = get_taiwan_now()
+    roc_year = now.year - 1911
+    return f"{roc_year} 年 {now.month} 月 {now.day} 日"
+
+
+def get_ppt_filename() -> str:
+    """產生標準簡報檔名：J418、J419動火管制表115.12.01.pptx（以台灣當日日期為主）。"""
+    now = get_taiwan_now()
+    roc_year = now.year - 1911
+    return f"J418、J419動火管制表{roc_year}.{now.month:02d}.{now.day:02d}.pptx"
 
 
 def find_template_path(tmpl_name: str) -> str:
@@ -432,11 +688,16 @@ def draw_vendor_badge(draw_ctx, x1, y1, x2, y2, text, font, pad_x=2, pad_y=1):
     draw_ctx.rounded_rectangle(
         [x1, y1, x2, y2],
         radius=2,
-        fill=(*UNIFIED_VENDOR_COLOR, 220),
+        fill=(*UNIFIED_VENDOR_COLOR, 225),
         outline=(*UNIFIED_VENDOR_COLOR, 255),
     )
+    tb = font.getbbox(text)
+    tw = tb[2] - tb[0]
+    th = tb[3] - tb[1]
+    tx = x1 + (x2 - x1 - tw) / 2 - tb[0]
+    ty = y1 + (y2 - y1 - th) / 2 - tb[1]
     draw_ctx.text(
-        (x1 + pad_x, y1 + pad_y - 1),
+        (tx, ty),
         text,
         fill=(255, 255, 255, 255),
         font=font,
@@ -500,17 +761,54 @@ def generate_ship_diagram(
             if vendor not in block_vendors.setdefault(b_key, []):
                 block_vendors[b_key].append(vendor)
 
-    def layout_row(v_list, target_w):
-        sizes = [11, 10, 9, 8.5, 8, 7.5, 7]
+    def layout_row(v_list, target_w, max_bh: float = 99.0):
+        sizes = [11, 10, 9.5, 9, 8.5, 8, 7.5, 7]
+        widths = []
+        tot = 0
         for f_sz in sizes:
             f = get_system_font(f_sz)
             px = 3 if f_sz >= 10 else 2
             gap = 2 if len(v_list) > 2 else 3
+            th = f.getbbox("良")[3] - f.getbbox("良")[1]
+            bh = th + 2
             widths = [f.getbbox(v)[2] - f.getbbox(v)[0] + px * 2 for v in v_list]
             tot = sum(widths) + (len(v_list) - 1) * gap
-            if tot <= target_w or f_sz == sizes[-1]:
-                return f, f_sz, widths, tot, gap, px
-        return get_system_font(7), 7, widths, tot, 2, 2
+            if (tot <= target_w and bh <= max_bh) or f_sz == sizes[-1]:
+                return f, f_sz, widths, tot, gap, px, bh
+        f7 = get_system_font(7)
+        bh7 = (f7.getbbox("良")[3] - f7.getbbox("良")[1]) + 2
+        return f7, 7, widths, tot, 2, 2, bh7
+
+    def draw_stacked_in_wing(v_sublist, wx1, wx2, wy1, wy2):
+        """在船段文字左右兩側寬敞翼區繪製 1~2 排廠商標籤，完全避開中間船段字樣與外框線。"""
+        if not v_sublist:
+            return
+        w_avail = max(12, wx2 - wx1)
+        h_avail = max(10, wy2 - wy1)
+        if len(v_sublist) == 1:
+            f, _, widths, tot, _, px, bh = layout_row(v_sublist, w_avail, h_avail)
+            bw = min(widths[0], w_avail)
+            bx = wx1 + (w_avail - bw) / 2
+            by = wy1 + (h_avail - bh) / 2
+            draw_vendor_badge(draw, bx, by, bx + bw, by + bh, v_sublist[0], f, px, 1)
+        else:
+            # 2 家以上在同翼時上下雙層排列
+            mid = (len(v_sublist) + 1) // 2
+            sub_rows = [v_sublist[:mid], v_sublist[mid:]]
+            slot_h = (h_avail - 2) / 2
+            for s_idx, sr in enumerate(sub_rows):
+                f, _, widths, tot, gap, px, bh = layout_row(sr, w_avail, slot_h)
+                sy = wy1 + s_idx * (slot_h + 2) + max(0, (slot_h - bh) / 2)
+                sx = max(wx1, wx1 + (w_avail - tot) / 2)
+                cur_x = sx
+                for i_v, vn in enumerate(sr):
+                    bw = widths[i_v]
+                    draw_vendor_badge(
+                        draw, cur_x, sy, min(wx2, cur_x + bw), sy + bh, vn, f, px, 1
+                    )
+                    cur_x += bw + gap
+
+    row_b_blocks = {"B6B", "B5B", "B1B", "B2B", "B3B", "B4B"}
 
     for block_key, vendors in block_vendors.items():
         if block_key not in CELL_BOUNDS:
@@ -526,19 +824,51 @@ def generate_ship_diagram(
             ),
         )
 
+        # 📌 船底 B 排 (B6B, B5B, B1B, B2B, B3B, B4B) 高度僅 33px 且文字居中，
+        # 改為「文字左右雙翼避讓排版」，徹底杜絕遮擋 B3B / B4B 等船段名稱！
+        if block_key in row_b_blocks:
+            wy1 = c_ymin + 2
+            wy2 = c_ymax - 2
+            left_x1, left_x2 = c_xmin + 3, t_xmin - 3
+            right_x1, right_x2 = t_xmax + 3, c_xmax - 3
+
+            if block_key == "B6B":
+                # B6B 左下有船底斜線，優先擺放於右側平坦翼區 [361, 398]
+                if len(vendors) == 1:
+                    draw_stacked_in_wing(vendors, right_x1, right_x2, wy1, wy2)
+                else:
+                    # 右側為主，左側僅用上半部避開斜線
+                    draw_stacked_in_wing(vendors[:2], right_x1, right_x2, wy1, wy2)
+                    if len(vendors) > 2:
+                        draw_stacked_in_wing(
+                            vendors[2:], left_x1 + 3, left_x2, wy1, wy1 + 13
+                        )
+            else:
+                if len(vendors) == 1:
+                    draw_stacked_in_wing(vendors, left_x1, left_x2, wy1, wy2)
+                elif len(vendors) == 2:
+                    draw_stacked_in_wing([vendors[0]], left_x1, left_x2, wy1, wy2)
+                    draw_stacked_in_wing([vendors[1]], right_x1, right_x2, wy1, wy2)
+                else:
+                    mid = (len(vendors) + 1) // 2
+                    draw_stacked_in_wing(vendors[:mid], left_x1, left_x2, wy1, wy2)
+                    draw_stacked_in_wing(vendors[mid:], right_x1, right_x2, wy1, wy2)
+            continue
+
         safe_left = c_xmin + 2
         safe_right = c_xmax - 2
         safe_width = safe_right - safe_left
 
         # 特殊形狀區塊專屬安全定位 (避開斜角與邊界)
         if block_key == "F1":
-            # F1 上半部寬敞空間 y in [466, 496]，寬度 65px，絕不壓斜線且絕不跨入 B4T
+            # F1 上半部寬敞空間 y in [466, 496]，寬度 64px，絕不壓斜線且絕不跨入 B4T
             safe_top = 466
             safe_bottom = 496
             safe_left = 916
             safe_right = 980
             safe_width = safe_right - safe_left
             space_mode = "custom_box"
+            avail_h = safe_bottom - safe_top
         elif block_key == "FD":
             safe_top = 416
             safe_bottom = 445
@@ -546,19 +876,33 @@ def generate_ship_diagram(
             safe_right = 985
             safe_width = safe_right - safe_left
             space_mode = "custom_box"
+            avail_h = safe_bottom - safe_top
         elif block_key == "B4M":
             safe_right = 888
             safe_width = safe_right - safe_left
             space_mode = "below"
+            avail_h = (c_ymax - 2) - (t_ymax + 2)
+        elif block_key == "SK":
+            safe_left = 174
+            safe_width = safe_right - safe_left
+            space_mode = "above"
+            avail_h = (t_ymin - 2) - (c_ymin + 2)
         elif block_key == "1A1":
             space_mode = "below"
+            avail_h = (c_ymax - 2) - (t_ymax + 2)
         elif block_key == "B7T":
             # B7T 文字偏下，廠商標籤置於文字上方，絕不遮字
             space_mode = "above"
+            avail_h = (t_ymin - 2) - (c_ymin + 2)
         else:
-            space_below = (c_ymax - 2) - (t_ymax + 1)
-            space_above = (t_ymin - 1) - (c_ymin + 2)
-            space_mode = "below" if space_below >= 11 else "above"
+            space_below = (c_ymax - 2) - (t_ymax + 2)
+            space_above = (t_ymin - 2) - (c_ymin + 2)
+            if space_below >= 10:
+                space_mode = "below"
+                avail_h = space_below
+            else:
+                space_mode = "above"
+                avail_h = space_above
 
         num_vendors = len(vendors)
 
@@ -568,9 +912,9 @@ def generate_ship_diagram(
             rows = [vendors[:mid], vendors[mid:]]
             row_y = [safe_top, safe_top + 14]
             for r_idx, r_vendors in enumerate(rows):
-                f, f_sz, widths, tot, gap, px = layout_row(r_vendors, safe_width)
-                th = f.getbbox("良")[3] - f.getbbox("良")[1]
-                bh = th + 2
+                f, f_sz, widths, tot, gap, px, bh = layout_row(
+                    r_vendors, safe_width, 13
+                )
                 sx = (safe_left + safe_right) / 2 - tot / 2
                 sx = max(safe_left, min(sx, safe_right - tot))
                 cur_x = sx
@@ -583,21 +927,19 @@ def generate_ship_diagram(
                     cur_x += bw + gap
             continue
 
-        # 單排自動縮放字體排列
-        f, f_sz, widths, tot, gap, px = layout_row(vendors, safe_width)
-        th = f.getbbox("良")[3] - f.getbbox("良")[1]
-        bh = th + 2
+        # 單排自動縮放字體排列（同時約束寬度與可用高度，絕不壓線或壓字）
+        f, f_sz, widths, tot, gap, px, bh = layout_row(vendors, safe_width, avail_h)
 
         if space_mode == "custom_box":
             by1 = (safe_top + safe_bottom) / 2 - bh / 2
         elif space_mode == "below":
-            avail_y1 = t_ymax + 1
+            avail_y1 = t_ymax + 2
             avail_y2 = c_ymax - 2
             by1 = (avail_y1 + avail_y2) / 2 - bh / 2
             by1 = max(avail_y1, min(by1, avail_y2 - bh))
         else:
             avail_y1 = c_ymin + 2
-            avail_y2 = t_ymin - 1
+            avail_y2 = t_ymin - 2
             by1 = (avail_y1 + avail_y2) / 2 - bh / 2
             by1 = max(avail_y1, min(by1, avail_y2 - bh))
 
@@ -644,7 +986,7 @@ def generate_hotwork_pptx(
         if not proj_records and len(projects_present) > 1:
             continue
 
-        # 1. 產生船段圖 Slide (全螢幕高解析度船段圖)
+        # 1. 產生船段圖 Slide (全螢幕高解析度船段圖，底圖已自帶頁碼，不重複疊加)
         slide_img = prs.slides.add_slide(blank_layout)
         diagram_img = generate_ship_diagram(
             records=records, target_project=proj, custom_date=custom_date
@@ -655,17 +997,6 @@ def generate_hotwork_pptx(
         slide_img.shapes.add_picture(
             buf_img, 0, 0, width=prs.slide_width, height=prs.slide_height
         )
-
-        # 船段圖右下角頁碼
-        sn_img_box = slide_img.shapes.add_textbox(
-            Emu(7010400), Emu(4869656), Emu(2000000), Emu(250000)
-        )
-        p_sn_img = sn_img_box.text_frame.paragraphs[0]
-        p_sn_img.alignment = PP_ALIGN.RIGHT
-        p_sn_img.text = str(slide_counter)
-        p_sn_img.font.size = Pt(12)
-        p_sn_img.font.bold = True
-        p_sn_img.font.color.rgb = RGBColor(0, 51, 153)
         slide_counter += 1
 
         # 2. 產生管制表表格 Slide (完全對齊造船廠規範格式)
@@ -946,12 +1277,42 @@ WATCHER_ALIASES = {
 }
 
 
-def calibrate_person_name(name: str, aliases: dict, is_watcher: bool = False) -> str:
-    """校正常見手寫同音錯別字（僅套用內建確知錯字表，絕不將合法人員姓名強制覆寫成其他人）。"""
+def calibrate_person_name(
+    name: str, aliases: dict, is_watcher: bool = False, vendor: str = ""
+) -> str:
+    """
+    校正常見手寫同音錯別字，並結合「該廠商固定人員班底」輔助修正單字筆誤：
+    1. 優先套用內建確知錯字表（如 蘇芍 -> 蘇荇）。
+    2. 若該姓名已存在於全局已知合法人員名單中，原樣保留（絕不把合法人員強改為他人）。
+    3. 若不在已知合法人員名單中（疑似手寫辨識錯 1 個字），且該申請廠商已有記憶的固定班底，
+       則優先與該廠商班底進行高門檻相似度比對（cutoff=0.66，例如 3 字中對 2 字）。
+    """
     if not name:
         return ""
     clean = str(name).strip()
-    return aliases.get(clean, clean)
+    clean = aliases.get(clean, clean)
+
+    mem = load_learned_memory()
+    known_global = (
+        set(PRIMARY_WATCHERS) | set(mem.get("watcher_roster", []))
+        if is_watcher
+        else set(PRIMARY_WORKERS) | set(mem.get("worker_roster", []))
+    )
+    if clean in known_global:
+        return clean
+
+    v_clean = strip_vendor_suffix(vendor) if vendor else ""
+    if v_clean:
+        crew_map_key = "vendor_watchers" if is_watcher else "vendor_workers"
+        vendor_crew = mem.get(crew_map_key, {}).get(v_clean, [])
+        if vendor_crew:
+            matches = difflib.get_close_matches(
+                clean, vendor_crew, n=1, cutoff=0.66
+            )
+            if matches:
+                return matches[0]
+
+    return clean
 
 
 def _append_confusion_hint(mem: dict, field: str, misread: str, actual: str):
@@ -961,7 +1322,6 @@ def _append_confusion_hint(mem: dict, field: str, misread: str, actual: str):
     if not misread or not actual or misread == actual:
         return
     hints = mem.setdefault("confusion_hints", [])
-    # 去重：若已有相同 (field, misread, actual) 則移至最新
     hints = [
         h for h in hints
         if not (
@@ -971,30 +1331,92 @@ def _append_confusion_hint(mem: dict, field: str, misread: str, actual: str):
         )
     ]
     hints.append({"field": field, "misread": misread, "actual": actual})
-    # 最多保留最新 30 筆，維持 Prompt 精簡高速
     mem["confusion_hints"] = hints[-30:]
 
 
-def record_cell_corrections(cell_diffs: List[Tuple[str, str, str]]) -> dict:
+def _is_valid_learned_value(val: str) -> bool:
+    if not val:
+        return False
+    bad_tokens = ("辨識失敗", "檔案不存在", "模型連線逾時", "未知")
+    return not any(b in val for b in bad_tokens)
+
+
+def _bind_vendor_crew_in_mem(
+    mem: dict,
+    vendor_raw: str,
+    worker_raw: str,
+    watcher_raw: str,
+    old_vendor_raw: str = "",
+) -> int:
+    """將同一列確認後之『申請廠商 ↔ 動火人員 / 監火人員』寫入該廠商專屬固定班底記憶。"""
+    v_clean = strip_vendor_suffix(vendor_raw)
+    if not _is_valid_learned_value(v_clean):
+        return 0
+
+    added_bindings = 0
+    old_v = strip_vendor_suffix(old_vendor_raw) if old_vendor_raw else ""
+
+    w_str = str(worker_raw or "").strip()
+    fw_str = str(watcher_raw or "").strip()
+
+    # 若使用者剛剛把同一列的廠商從舊誤判廠商改成新廠商，順手清掉先前誤綁在舊廠商下的該名人員
+    if old_v and old_v != v_clean:
+        if w_str and old_v in mem.get("vendor_workers", {}):
+            if w_str in mem["vendor_workers"][old_v]:
+                mem["vendor_workers"][old_v].remove(w_str)
+        if fw_str and old_v in mem.get("vendor_watchers", {}):
+            if fw_str in mem["vendor_watchers"][old_v]:
+                mem["vendor_watchers"][old_v].remove(fw_str)
+
+    if (
+        v_clean not in PRIMARY_VENDORS
+        and v_clean not in mem["custom_vendors"]
+    ):
+        mem["custom_vendors"].append(v_clean)
+
+    if _is_valid_learned_value(w_str):
+        if w_str not in PRIMARY_WORKERS and w_str not in mem["worker_roster"]:
+            mem["worker_roster"].append(w_str)
+        w_list = mem.setdefault("vendor_workers", {}).setdefault(v_clean, [])
+        if w_str not in w_list:
+            w_list.append(w_str)
+            added_bindings += 1
+
+    if _is_valid_learned_value(fw_str):
+        if fw_str not in PRIMARY_WATCHERS and fw_str not in mem["watcher_roster"]:
+            mem["watcher_roster"].append(fw_str)
+        fw_list = mem.setdefault("vendor_watchers", {}).setdefault(v_clean, [])
+        if fw_str not in fw_list:
+            fw_list.append(fw_str)
+            added_bindings += 1
+
+    return added_bindings
+
+
+def record_cell_corrections(
+    cell_diffs: List[Tuple[str, str, str]],
+    touched_rows: List[Tuple[Dict[str, str], str]] = None,
+) -> dict:
     """
-    依據使用者剛修改/新增的儲存格差異 (field, old_val, new_val) 進行安全 AI 學習：
-    1. 若出現新廠商、新動火人員、新監火人員，立即加入優先辨識名單，讓未來照片辨識更準確。
-    2. 若為手寫誤判校正，僅記錄為「易混淆字跡提醒」供 Gemini 辨識照片時仔細核對筆畫，
-       絕不建立強制別名覆蓋規則（避免把『日順安』通通誤改成『啟進』）。
+    依據使用者剛修改/新增的儲存格差異與所在列資料進行安全 AI 學習：
+    1. 新廠商、新動火人員、新監火人員立即加入優先名單。
+    2. 自動記憶該列之『申請廠商 ↔ 動火人員 / 監火人員』固定班底關聯。
+    3. 手寫誤判僅記錄為「易混淆字跡提醒」供 Gemini 辨識時仔細核對，絕不強制覆蓋合法名稱。
     """
     summary = {
         "changed": 0,
         "added_vendors": [],
         "added_workers": [],
         "added_watchers": [],
+        "added_crew_bindings": 0,
     }
-    if not cell_diffs:
+    if not cell_diffs and not touched_rows:
         return summary
 
     mem = load_learned_memory()
     changed = 0
 
-    for field, old_raw, new_raw in cell_diffs:
+    for field, old_raw, new_raw in cell_diffs or []:
         old_s = str(old_raw).strip() if old_raw is not None else ""
         new_s = str(new_raw).strip() if new_raw is not None else ""
         if not new_s or new_s == old_s:
@@ -1002,7 +1424,7 @@ def record_cell_corrections(cell_diffs: List[Tuple[str, str, str]]) -> dict:
 
         if field == "申請廠商":
             v_clean = strip_vendor_suffix(new_s)
-            if v_clean:
+            if v_clean and _is_valid_learned_value(v_clean):
                 if (
                     v_clean not in PRIMARY_VENDORS
                     and v_clean not in mem["custom_vendors"]
@@ -1014,38 +1436,69 @@ def record_cell_corrections(cell_diffs: List[Tuple[str, str, str]]) -> dict:
                 changed += 1
 
         elif field == "動火人員":
-            if (
-                new_s not in PRIMARY_WORKERS
-                and new_s not in mem["worker_roster"]
-            ):
-                mem["worker_roster"].append(new_s)
-                summary["added_workers"].append(new_s)
-            if old_s:
-                _append_confusion_hint(mem, "動火人員", old_s, new_s)
-            changed += 1
+            if _is_valid_learned_value(new_s):
+                if (
+                    new_s not in PRIMARY_WORKERS
+                    and new_s not in mem["worker_roster"]
+                ):
+                    mem["worker_roster"].append(new_s)
+                    summary["added_workers"].append(new_s)
+                if old_s:
+                    _append_confusion_hint(mem, "動火人員", old_s, new_s)
+                changed += 1
 
         elif field == "監火人員":
-            if (
-                new_s not in PRIMARY_WATCHERS
-                and new_s not in mem["watcher_roster"]
-            ):
-                mem["watcher_roster"].append(new_s)
-                summary["added_watchers"].append(new_s)
-            if old_s:
-                _append_confusion_hint(mem, "監火人員", old_s, new_s)
-            changed += 1
+            if _is_valid_learned_value(new_s):
+                if (
+                    new_s not in PRIMARY_WATCHERS
+                    and new_s not in mem["watcher_roster"]
+                ):
+                    mem["watcher_roster"].append(new_s)
+                    summary["added_watchers"].append(new_s)
+                if old_s:
+                    _append_confusion_hint(mem, "監火人員", old_s, new_s)
+                changed += 1
 
         elif field == "動火位置":
             if old_s:
                 _append_confusion_hint(mem, "動火位置", old_s, new_s)
             changed += 1
 
-    if changed > 0:
-        mem["corrections_count"] = mem.get("corrections_count", 0) + changed
+    # 同步學習被修改列之「廠商 ↔ 動火員/監火員」固定班底配對
+    crew_added = 0
+    for row_dict, old_v_str in touched_rows or []:
+        crew_added += _bind_vendor_crew_in_mem(
+            mem,
+            vendor_raw=row_dict.get("申請廠商", ""),
+            worker_raw=row_dict.get("動火人員", ""),
+            watcher_raw=row_dict.get("監火人員", ""),
+            old_vendor_raw=old_v_str,
+        )
+    summary["added_crew_bindings"] = crew_added
+
+    if changed > 0 or crew_added > 0:
+        mem["corrections_count"] = mem.get("corrections_count", 0) + max(changed, 1)
         save_learned_memory(mem)
-        summary["changed"] = changed
+        summary["changed"] = max(changed, 1 if crew_added > 0 else 0)
 
     return summary
+
+
+def learn_full_table_crews(records: List[Dict[str, str]]) -> int:
+    """一鍵將使用者檢查確認無誤之整份表格『申請廠商 ↔ 動火員 / 監火員』寫入固定班底記憶。"""
+    if not records:
+        return 0
+    mem = load_learned_memory()
+    added_total = 0
+    for r in records:
+        added_total += _bind_vendor_crew_in_mem(
+            mem,
+            vendor_raw=r.get("申請廠商", ""),
+            worker_raw=r.get("動火人員", ""),
+            watcher_raw=r.get("監火人員", ""),
+        )
+    save_learned_memory(mem)
+    return added_total
 
 
 def record_user_corrections(orig_records: list, edited_records: list) -> int:
@@ -1053,36 +1506,107 @@ def record_user_corrections(orig_records: list, edited_records: list) -> int:
     if not edited_records:
         return 0
     cell_diffs: List[Tuple[str, str, str]] = []
+    touched_rows: List[Tuple[Dict[str, str], str]] = []
     tracked_fields = ("申請廠商", "動火人員", "監火人員", "動火位置")
     common_len = min(len(orig_records or []), len(edited_records))
     for i in range(common_len):
         orig = orig_records[i]
         ed = edited_records[i]
+        row_changed = False
+        old_v = str(orig.get("申請廠商", "")).strip()
         for f in tracked_fields:
             v_orig = str(orig.get(f, "")).strip()
             v_new = str(ed.get(f, "")).strip()
             if v_new and v_new != v_orig:
                 cell_diffs.append((f, v_orig, v_new))
+                row_changed = True
+        if row_changed:
+            touched_rows.append((ed, old_v))
     for i in range(common_len, len(edited_records)):
         ed = edited_records[i]
+        row_changed = False
         for f in tracked_fields:
             v_new = str(ed.get(f, "")).strip()
             if v_new:
                 cell_diffs.append((f, "", v_new))
-    return record_cell_corrections(cell_diffs)["changed"]
-
+                row_changed = True
+        if row_changed:
+            touched_rows.append((ed, ""))
+    return record_cell_corrections(cell_diffs, touched_rows)["changed"]
 
 
 def ensure_valid_model(model_name: str) -> str:
-    """強制過濾低配額易鎖死模型，確保採用超高額度之 Lite 模型。"""
+    """確保選用支援之現代高速模型（僅過濾已淘汰之舊世代 1.5 / 2.0 / 2.5 模型）。"""
     if not model_name:
         return DEFAULT_MODEL
     s = str(model_name).strip()
-    if s in ["gemini-3.6-flash", "gemini-3.5-flash"] or any(
-        old in s for old in ["2.5", "2.0", "1.5"]
-    ):
+    if any(old in s for old in ["2.5", "2.0", "1.5"]):
         return DEFAULT_MODEL
     return s
+
+
+def call_gemini_ocr(client: genai.Client, model_name: str, contents: list):
+    """
+    針對不同世代模型自動套用最佳極速參數：
+    - 對 gemini-3.8-flash / 3.6-flash 啟用 thinking_level='LOW'（兼具高精準視覺推論與極速低延遲）。
+    - 若端點不支援 thinking_config 參數，自動無縫退回標準設定重試。
+    """
+    use_low_thinking = (
+        any(tag in model_name for tag in ("3.8-flash", "3.6-flash"))
+        and "lite" not in model_name
+    )
+    if use_low_thinking:
+        try:
+            cfg_fast = types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+                thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+            )
+            return client.models.generate_content(
+                model=model_name, contents=contents, config=cfg_fast
+            )
+        except Exception as e:
+            err_l = str(e).lower()
+            if "thinking" not in err_l and "invalid_argument" not in err_l and "400" not in err_l:
+                raise
+
+    cfg_std = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        temperature=0.1,
+    )
+    return client.models.generate_content(
+        model=model_name, contents=contents, config=cfg_std
+    )
+
+
+def _format_ocr_item(item: dict, fallback_fname: str) -> Dict[str, str]:
+    sub_fname = item.get("filename") or fallback_fname or "未知檔名"
+    v_clean = clean_vendor_name(item.get("vendor", item.get("申請廠商", "")))
+    return {
+        "照片檔名": sub_fname,
+        "專案名稱": normalize_project_name(
+            item.get("project", item.get("專案名稱", ""))
+        ),
+        "申請廠商": v_clean,
+        "動火位置": normalize_location_string(
+            item.get("location", item.get("動火位置", ""))
+        ),
+        "動火人員": calibrate_person_name(
+            item.get("worker", item.get("動火人員", "")),
+            WORKER_ALIASES,
+            is_watcher=False,
+            vendor=v_clean,
+        ),
+        "監火人員": calibrate_person_name(
+            item.get("fire_watcher", item.get("監火人員", "")),
+            WATCHER_ALIASES,
+            is_watcher=True,
+            vendor=v_clean,
+        ),
+        "滅火器類型": clean_extinguisher_type(
+            item.get("extinguisher", item.get("滅火器類型", ""))
+        ),
+    }
 
 
 # ------------------------------------------------------------------
@@ -1118,16 +1642,10 @@ def process_single_image_ocr(
         f"【照片檔名: {fname}】",
         types.Part.from_bytes(data=c_bytes, mime_type="image/jpeg"),
     ]
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        temperature=0.1,
-    )
 
     for m in candidate_models:
         try:
-            response = client.models.generate_content(
-                model=m, contents=contents, config=config
-            )
+            response = call_gemini_ocr(client, m, contents)
             if response and response.text:
                 clean_text = (
                     response.text.replace("```json", "").replace("```", "").strip()
@@ -1140,31 +1658,7 @@ def process_single_image_ocr(
                 else:
                     item = {}
 
-                return {
-                    "照片檔名": fname,
-                    "專案名稱": normalize_project_name(
-                        item.get("project", item.get("專案名稱", ""))
-                    ),
-                    "申請廠商": clean_vendor_name(
-                        item.get("vendor", item.get("申請廠商", ""))
-                    ),
-                    "動火位置": normalize_location_string(
-                        item.get("location", item.get("動火位置", ""))
-                    ),
-                    "動火人員": calibrate_person_name(
-                        item.get("worker", item.get("動火人員", "")),
-                        WORKER_ALIASES,
-                        is_watcher=False,
-                    ),
-                    "監火人員": calibrate_person_name(
-                        item.get("fire_watcher", item.get("監火人員", "")),
-                        WATCHER_ALIASES,
-                        is_watcher=True,
-                    ),
-                    "滅火器類型": clean_extinguisher_type(
-                        item.get("extinguisher", item.get("滅火器類型", ""))
-                    ),
-                }
+                return _format_ocr_item(item, fname)
         except Exception:
             continue
 
@@ -1180,7 +1674,7 @@ def process_single_image_ocr(
 
 
 # ------------------------------------------------------------------
-# 📌 後台獨立線程 worker：負責執行 Gemini API 辨識 (極速批次架構)
+# 📌 後台獨立線程 worker：負責執行 Gemini API 辨識 (雙批次平行極速架構)
 # ------------------------------------------------------------------
 def run_background_ocr_task(
     task_id: str,
@@ -1222,6 +1716,33 @@ def run_background_ocr_task(
         fw for fw in mem.get("watcher_roster", []) if fw not in PRIMARY_WATCHERS
     ]
     watchers_prompt_str = ", ".join(all_priority_watchers)
+
+    # 組合「各廠商固定人員班底」領域知識區塊，雙向提升廠商與人員手寫辨識精準度
+    crew_block = ""
+    v_workers_map = mem.get("vendor_workers", {})
+    v_watchers_map = mem.get("vendor_watchers", {})
+    all_crew_vendors = sorted(set(v_workers_map.keys()) | set(v_watchers_map.keys()))
+    if all_crew_vendors:
+        crew_lines = []
+        for vc in all_crew_vendors:
+            cw = v_workers_map.get(vc, [])
+            cfw = v_watchers_map.get(vc, [])
+            parts = []
+            if cw:
+                parts.append(f"固定動火員[{', '.join(cw)}]")
+            if cfw:
+                parts.append(f"固定監火員[{', '.join(cfw)}]")
+            if parts:
+                crew_lines.append(f"  - {vc}：{'；'.join(parts)}")
+        if crew_lines:
+            crew_block = (
+                "\n\n【重要領域知識：各申請廠商之固定人員班底關聯】\n"
+                "造船廠各廠商的動火員與監火員基本上是固定那幾位，極少跨廠商調動：\n"
+                + "\n".join(crew_lines)
+                + "\n  👉 雙向辨識技巧：\n"
+                "  (a) 若『申請廠商』字跡清楚、但人員姓名潦草，請優先從該廠商的固定班底比對筆畫最吻合的姓名。\n"
+                "  (b) 若『動火員/監火員』字跡或印章清楚、但『申請廠商』字跡潦草，請交叉參考該人員所屬的固定廠商輔助判斷（仍須核對照片實際筆畫，若有新進或例外情況則以照片為準）。"
+            )
 
     hints_block = ""
     confusion_hints = mem.get("confusion_hints", [])
@@ -1282,36 +1803,26 @@ def run_background_ocr_task(
 3. 廠商名稱不可包含工程行、公司、企業社等詞彙，以首要廠商名單為優先。
 4. 動火位置若為工令圖號 MS01 等請自動對照轉換為船段；若出現 B15 等代號必須校正為 B1S。
 5. 動火人員欄位只能呈現一位姓名，且絕對不要與監火人員同一人。
-6. 僅輸出純 JSON 陣列。{hints_block}"""
+6. 僅輸出純 JSON 陣列。{crew_block}{hints_block}"""
 
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        temperature=0.1,
-    )
-
-    all_results = []
     start_time = time.time()
-
     task_data["status"] = "processing"
-    task_data["progress_pct"] = 0.0
+    task_data["progress_pct"] = 0.05
+    task_data["msg"] = f"⚡ 正在平行極速辨識 {total_files} 張照片（模型: {primary_model}）..."
     save_task_status(task_id, task_data)
 
-    current_working_model = primary_model
+    auth_error_holder: List[str] = []
+    progress_lock = threading.Lock()
+    completed_files = 0
+    results_by_batch: Dict[int, List[Dict[str, str]]] = {}
 
-    for b_idx in range(total_batches):
+    def _run_one_batch(b_idx: int) -> Tuple[int, List[Dict[str, str]]]:
         start_idx = b_idx * batch_size
         end_idx = min(start_idx + batch_size, total_files)
         batch_filenames = filenames[start_idx:end_idx]
 
-        task_data["msg"] = (
-            f"⚡ 正在極速分析第 {start_idx + 1} ~ {end_idx} / {total_files} 張照片 (批次"
-            f" {b_idx + 1}/{total_batches})..."
-        )
-        save_task_status(task_id, task_data)
-
         contents = [prompt]
         batch_files_objs = []
-
         for fname in batch_filenames:
             fpath = os.path.join(img_folder, fname)
             if os.path.exists(fpath):
@@ -1323,18 +1834,14 @@ def run_background_ocr_task(
                 )
                 batch_files_objs.append(fname)
 
-        batch_results = []
+        batch_results: List[Dict[str, str]] = []
         batch_success = False
 
-        models_to_try = [current_working_model] + [
-            m for m in candidate_models if m != current_working_model
-        ]
-
-        for active_model in models_to_try:
+        for active_model in candidate_models:
+            if auth_error_holder:
+                return b_idx, []
             try:
-                response = client.models.generate_content(
-                    model=active_model, contents=contents, config=config
-                )
+                response = call_gemini_ocr(client, active_model, contents)
                 if response and response.text:
                     clean_text = (
                         response.text.replace("```json", "")
@@ -1344,35 +1851,12 @@ def run_background_ocr_task(
                     data_list = json.loads(clean_text)
                     if isinstance(data_list, list):
                         for idx_sub, item in enumerate(data_list):
-                            sub_fname = item.get("filename")
-                            if not sub_fname and idx_sub < len(batch_files_objs):
-                                sub_fname = batch_files_objs[idx_sub]
-                            batch_results.append({
-                                "照片檔名": sub_fname or "未知檔名",
-                                "專案名稱": normalize_project_name(
-                                    item.get("project", item.get("專案名稱", ""))
-                                ),
-                                "申請廠商": clean_vendor_name(
-                                    item.get("vendor", item.get("申請廠商", ""))
-                                ),
-                                "動火位置": normalize_location_string(
-                                    item.get("location", item.get("動火位置", ""))
-                                ),
-                                "動火人員": calibrate_person_name(
-                                    item.get("worker", item.get("動火人員", "")),
-                                    WORKER_ALIASES,
-                                    is_watcher=False,
-                                ),
-                                "監火人員": calibrate_person_name(
-                                    item.get("fire_watcher", item.get("監火人員", "")),
-                                    WATCHER_ALIASES,
-                                    is_watcher=True,
-                                ),
-                                "滅火器類型": clean_extinguisher_type(
-                                    item.get("extinguisher", item.get("滅火器類型", ""))
-                                ),
-                            })
-                        current_working_model = active_model
+                            fb_name = (
+                                batch_files_objs[idx_sub]
+                                if idx_sub < len(batch_files_objs)
+                                else "未知檔名"
+                            )
+                            batch_results.append(_format_ocr_item(item, fb_name))
                         batch_success = True
                         break
             except Exception as e:
@@ -1382,21 +1866,16 @@ def run_background_ocr_task(
                     for kw in [
                         "401",
                         "unauthenticated",
-                        "invalid_argument",
+                        "api key not valid",
+                        "api_key_invalid",
                         "permission_denied",
                         "403",
                     ]
                 ):
-                    task_data["status"] = "error"
-                    task_data["msg"] = (
-                        f"❌ API Key 金鑰無效或未授權！請檢查 API Key: {e}"
-                    )
-                    save_task_status(task_id, task_data)
-                    return
-                # 限速或忙碌時不浪費時間乾等，即刻無縫換下一順位模型
+                    auth_error_holder.append(str(e))
+                    return b_idx, []
                 continue
 
-        # 若整批偶發失敗或有缺漏，自動單張補救
         if not batch_success or len(batch_results) < len(batch_files_objs):
             already_done = {r.get("照片檔名") for r in batch_results}
             for fname in batch_files_objs:
@@ -1411,17 +1890,71 @@ def run_background_ocr_task(
                     )
                     batch_results.append(res_single)
 
-        all_results.extend(batch_results)
+        return b_idx, batch_results
 
-        task_data["progress_pct"] = end_idx / total_files
-        task_data["results"] = all_results
-        task_data["stats"]["elapsed"] = time.time() - start_time
+    # 若間隔設為 0 秒，啟用雙線程平行批次請求，14 張照片（2 批）同時送出，時間直接減半！
+    if inter_batch_delay == 0 and total_batches > 1:
+        max_workers = min(2, total_batches)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {
+                pool.submit(_run_one_batch, b_idx): b_idx
+                for b_idx in range(total_batches)
+            }
+            for fut in as_completed(futures):
+                b_idx, b_res = fut.result()
+                if auth_error_holder:
+                    break
+                with progress_lock:
+                    results_by_batch[b_idx] = b_res
+                    completed_files += len(b_res)
+                    ordered_partial = []
+                    for k in sorted(results_by_batch.keys()):
+                        ordered_partial.extend(results_by_batch[k])
+                    task_data["progress_pct"] = min(
+                        0.99, completed_files / max(1, total_files)
+                    )
+                    task_data["results"] = ordered_partial
+                    task_data["msg"] = (
+                        f"⚡ 已平行完成 {completed_files} / {total_files} 張照片..."
+                    )
+                    task_data["stats"]["elapsed"] = time.time() - start_time
+                    save_task_status(task_id, task_data)
+    else:
+        for b_idx in range(total_batches):
+            _, b_res = _run_one_batch(b_idx)
+            if auth_error_holder:
+                break
+            results_by_batch[b_idx] = b_res
+            completed_files += len(b_res)
+            ordered_partial = []
+            for k in sorted(results_by_batch.keys()):
+                ordered_partial.extend(results_by_batch[k])
+            task_data["progress_pct"] = min(
+                0.99, completed_files / max(1, total_files)
+            )
+            task_data["results"] = ordered_partial
+            task_data["msg"] = (
+                f"⚡ 已完成 {completed_files} / {total_files} 張照片 (批次 {b_idx + 1}/{total_batches})..."
+            )
+            task_data["stats"]["elapsed"] = time.time() - start_time
+            save_task_status(task_id, task_data)
+            if b_idx < total_batches - 1 and inter_batch_delay > 0:
+                time.sleep(inter_batch_delay)
+
+    if auth_error_holder:
+        task_data["status"] = "error"
+        task_data["msg"] = (
+            f"❌ API Key 金鑰無效或未授權！請檢查 API Key: {auth_error_holder[0]}"
+        )
         save_task_status(task_id, task_data)
+        return
 
-        if b_idx < total_batches - 1 and inter_batch_delay > 0:
-            time.sleep(inter_batch_delay)
+    all_results = []
+    for k in range(total_batches):
+        all_results.extend(results_by_batch.get(k, []))
 
     elapsed_total = time.time() - start_time
+    task_data["results"] = all_results
     task_data["status"] = "completed"
     task_data["msg"] = (
         f"🎉 辨識完成！共處理 {total_files} 張照片，耗時 {elapsed_total:.1f} 秒"
@@ -1463,10 +1996,11 @@ else:
     st.sidebar.warning("⚠️ 尚未設定 API Key，請於上方輸入或在 Streamlit Secrets 設定 `GEMINI_API_KEY`。")
 
 model_choice = st.sidebar.selectbox(
-    "AI 模型選擇 (高配額極速清單):",
+    "AI 辨識模型選擇:",
     SAFE_MODELS,
     index=0,
-    help="嚴選高免費配額、極速回應的 Flash Lite 模型，徹底杜絕限速與逾時問題！",
+    format_func=lambda m: MODEL_LABELS.get(m, m),
+    help="預設採用最新 gemini-3.8-flash 搭配低延遲模式，手寫字跡辨識精準度大幅超越 Lite 版；若遇流量限制亦會自動無縫切換備援模型！",
 )
 
 st.sidebar.markdown("---")
@@ -1477,20 +2011,20 @@ batch_size = st.sidebar.slider(
     1,
     14,
     7,
-    help="建議 7 張/次，14 張相片只需 2 個批次約 8 秒即可全數完成",
+    help="建議 7 張/次，搭配 0 秒平行模式，14 張相片雙批次同時送出僅需約 5 秒完成",
 )
 inter_batch_delay = st.sidebar.slider(
-    "⏱️ 批次間隔冷卻 (秒):",
+    "⏱️ 批次間隔冷卻 (秒，設 0 啟用雙線程平行加速):",
     0,
     5,
-    1,
-    help="每個批次間微幅冷卻 1 秒，可確保永遠不觸發 API 流量峰值警告",
+    0,
+    help="設為 0 秒時會啟用雙批次平行辨識，速度最快；若使用免費版配額較緊可調為 1 秒",
 )
 max_img_dim = st.sidebar.select_slider(
     "📐 圖片極限解析度 (px):",
-    options=[640, 768, 1024],
-    value=768,
-    help="768px 為兼顧手寫字高清晰度與每張僅約 60KB 極速網路傳輸的最佳平衡點",
+    options=[640, 768, 1024, 1280],
+    value=1024,
+    help="1024px 可大幅提升潦草手寫筆畫與印章清晰度，每張壓縮後仍僅約 90KB，兼顧高精準與極速傳輸",
 )
 
 if st.sidebar.button("🔍 測試 API 金鑰連線"):
@@ -1600,12 +2134,15 @@ def extract_delta_cell_diffs(
     base_records: List[Dict[str, str]],
     prev_delta: dict,
     curr_delta: dict,
-) -> List[Tuple[str, str, str]]:
-    """精準比對本次編輯與前一次 delta 的單一儲存格差異，不受刪除列位偏移影響。"""
+    cols: List[str] = None,
+) -> Tuple[List[Tuple[str, str, str]], List[Tuple[Dict[str, str], str]]]:
+    """精準比對本次編輯與前一次 delta 的單一儲存格差異與異動列，不受刪除列位偏移影響。"""
     p = _normalize_delta(prev_delta or {})
     c = _normalize_delta(curr_delta or {})
     diffs: List[Tuple[str, str, str]] = []
+    touched_rows: List[Tuple[Dict[str, str], str]] = []
     tracked_fields = ("申請廠商", "動火人員", "監火人員", "動火位置")
+    col_list = cols or TABLE_COLUMNS
 
     # 1. 既有列的儲存格修改
     all_row_indices = set(p["edited_rows"].keys()) | set(c["edited_rows"].keys())
@@ -1614,23 +2151,37 @@ def extract_delta_cell_diffs(
             continue
         p_row = p["edited_rows"].get(idx, {})
         c_row = c["edited_rows"].get(idx, {})
+        row_changed = False
         for col in tracked_fields:
             base_val = base_records[idx].get(col, "")
             old_val = p_row.get(col, base_val)
             new_val = c_row.get(col, base_val)
             if new_val != old_val:
                 diffs.append((col, old_val, new_val))
+                row_changed = True
+        if row_changed:
+            merged_row = {col: base_records[idx].get(col, "") for col in col_list}
+            merged_row.update(c_row)
+            old_vendor_val = p_row.get(
+                "申請廠商", base_records[idx].get("申請廠商", "")
+            )
+            touched_rows.append((merged_row, old_vendor_val))
 
     # 2. 使用者手動新增列中的填寫內容
     for add_idx, c_add in enumerate(c["added_rows"]):
         p_add = p["added_rows"][add_idx] if add_idx < len(p["added_rows"]) else {}
+        row_changed = False
         for col in tracked_fields:
             old_val = p_add.get(col, "")
             new_val = c_add.get(col, "")
             if new_val and new_val != old_val:
                 diffs.append((col, old_val, new_val))
+                row_changed = True
+        if row_changed:
+            merged_add = {col: c_add.get(col, "") for col in col_list}
+            touched_rows.append((merged_add, p_add.get("申請廠商", "")))
 
-    return diffs
+    return diffs, touched_rows
 
 
 def handle_table_edit(task_id: str, editor_key: str, cols: List[str]):
@@ -1649,7 +2200,9 @@ def handle_table_edit(task_id: str, editor_key: str, cols: List[str]):
     curr_delta = st.session_state[editor_key]
 
     new_records = apply_editor_delta(base_records, curr_delta, cols)
-    cell_diffs = extract_delta_cell_diffs(base_records, prev_delta, curr_delta)
+    cell_diffs, touched_rows = extract_delta_cell_diffs(
+        base_records, prev_delta, curr_delta, cols
+    )
 
     # 立即將修改後的表格結果存回任務檔
     curr_task = load_task_status(task_id)
@@ -1660,16 +2213,30 @@ def handle_table_edit(task_id: str, editor_key: str, cols: List[str]):
     st.session_state[saved_key] = [dict(r) for r in new_records]
     st.session_state[prev_delta_key] = _normalize_delta(curr_delta)
 
-    # 立即執行安全 AI 學習並記錄待顯示之通知
-    if cell_diffs:
-        learn_summary = record_cell_corrections(cell_diffs)
+    # 立即執行安全 AI 學習（含廠商固定班底配對）並記錄待顯示之通知
+    if cell_diffs or touched_rows:
+        learn_summary = record_cell_corrections(cell_diffs, touched_rows)
         if learn_summary["changed"] > 0:
             st.session_state["_pending_learn_toast"] = learn_summary
 
 
 # ------------------------------------------------------------------
-# 📌 AI 自動學習記憶狀態面板 (因 on_change 已先執行，第一次修改即會立即更新)
+# 📌 AI 自動學習記憶狀態面板 (伺服器磁碟 + 瀏覽器 localStorage 雙重持久化)
 # ------------------------------------------------------------------
+current_mem = load_learned_memory()
+
+# 掛載隱形瀏覽器 localStorage 雙向同步橋接器（即使雲端重啟或關機重開也能自動還原記憶）
+if _BROWSER_MEM_SYNC_COMPONENT is not None:
+    try:
+        _BROWSER_MEM_SYNC_COMPONENT(
+            data={"server_mem": current_mem},
+            on_restored_mem_change=_handle_browser_memory_restore,
+            key="_mem_sync_bridge",
+        )
+        current_mem = load_learned_memory()
+    except Exception:
+        pass
+
 pending_toast = st.session_state.pop("_pending_learn_toast", None)
 if pending_toast:
     toast_parts = []
@@ -1685,31 +2252,50 @@ if pending_toast:
         toast_parts.append(
             f"新增監火員「{'、'.join(pending_toast['added_watchers'])}」"
         )
+    if pending_toast.get("added_crew_bindings", 0) > 0:
+        toast_parts.append(
+            f"綁定廠商班底 {pending_toast['added_crew_bindings']} 筆"
+        )
     detail_str = f"（{'；'.join(toast_parts)}）" if toast_parts else ""
     st.toast(
-        f"🧠 AI 已即時學習您修正的 {pending_toast['changed']} 筆校對資料{detail_str}！",
+        f"🧠 AI 已即時永久記憶您的校對資料{detail_str}！",
         icon="💡",
     )
 
 st.sidebar.markdown("---")
 st.sidebar.header("🧠 AI 自動學習記憶庫")
-current_mem = load_learned_memory()
 cust_v_cnt = len(current_mem.get("custom_vendors", []))
 w_cnt = len(current_mem.get("worker_roster", []))
 fw_cnt = len(current_mem.get("watcher_roster", []))
+v_workers_dict = current_mem.get("vendor_workers", {})
+v_watchers_dict = current_mem.get("vendor_watchers", {})
+crew_vendor_cnt = len(set(v_workers_dict.keys()) | set(v_watchers_dict.keys()))
 hints_list = current_mem.get("confusion_hints", [])
 hints_cnt = len(hints_list)
 corr_cnt = current_mem.get("corrections_count", 0)
 
 st.sidebar.markdown(
     f"- 📝 累計學習校對次數: **{corr_cnt}** 次\n"
+    f"- 🤝 已記憶廠商固定班底: **{crew_vendor_cnt}** 家廠商\n"
     f"- 🏢 已記憶新增廠商: **{cust_v_cnt}** 家\n"
     f"- 👷 已記憶新增動火員: **{w_cnt}** 人\n"
     f"- 🧯 已記憶新增監火員: **{fw_cnt}** 人\n"
     f"- 💡 易混淆字跡提醒: **{hints_cnt}** 筆"
 )
+st.sidebar.caption("🔒 已啟用「伺服器 + 瀏覽器雙重永久記憶」，關機或重新整理皆不會消失。")
 
-with st.sidebar.expander("🔍 檢視/管理 AI 記憶細項"):
+with st.sidebar.expander("🔍 檢視 / 備份 AI 記憶細項"):
+    if crew_vendor_cnt > 0:
+        st.write("🤝 **各廠商固定人員班底**:")
+        for vk in sorted(set(v_workers_dict.keys()) | set(v_watchers_dict.keys())):
+            vw = v_workers_dict.get(vk, [])
+            vfw = v_watchers_dict.get(vk, [])
+            segs = []
+            if vw:
+                segs.append(f"動火: {'、'.join(vw)}")
+            if vfw:
+                segs.append(f"監火: {'、'.join(vfw)}")
+            st.caption(f"• **{vk}** → {' ｜ '.join(segs)}")
     if cust_v_cnt > 0:
         st.write("🏢 **新增優先廠商**:", "、".join(current_mem["custom_vendors"]))
     if w_cnt > 0:
@@ -1722,8 +2308,42 @@ with st.sidebar.expander("🔍 檢視/管理 AI 記憶細項"):
             st.caption(
                 f"• [{h.get('field', '')}] 曾將「{h.get('actual', '')}」誤判為「{h.get('misread', '')}」"
             )
-    if cust_v_cnt == 0 and w_cnt == 0 and fw_cnt == 0 and hints_cnt == 0:
-        st.caption("目前尚無學習紀錄。雙擊修改下方表格儲存格後將立即自動學習。")
+    if (
+        crew_vendor_cnt == 0
+        and cust_v_cnt == 0
+        and w_cnt == 0
+        and fw_cnt == 0
+        and hints_cnt == 0
+    ):
+        st.caption("目前尚無學習紀錄。雙擊修改下方表格儲存格或點擊「一鍵記憶全表班底」即可永久記憶。")
+
+    st.download_button(
+        label="📥 下載記憶備份檔 (.json)",
+        data=json.dumps(current_mem, ensure_ascii=False, indent=2).encode("utf-8"),
+        file_name="hotwork_learned_memory.json",
+        mime="application/json",
+        use_container_width=True,
+    )
+    uploaded_mem_file = st.file_uploader(
+        "📤 匯入記憶備份檔 (.json):",
+        type=["json"],
+        key="mem_backup_uploader",
+    )
+    if uploaded_mem_file is not None:
+        sig_key = f"_imported_mem_{uploaded_mem_file.name}_{uploaded_mem_file.size}"
+        if not st.session_state.get(sig_key):
+            try:
+                imported_data = json.loads(
+                    uploaded_mem_file.read().decode("utf-8")
+                )
+                merged_imp = merge_learned_memories(current_mem, imported_data)
+                save_learned_memory(merged_imp)
+                st.session_state[sig_key] = True
+                st.success("✅ 記憶備份檔匯入成功！")
+                time.sleep(0.4)
+                st.rerun()
+            except Exception as imp_err:
+                st.error(f"匯入失敗: {imp_err}")
 
     if st.button("🗑️ 清空所有 AI 學習記憶", use_container_width=True):
         reset_learned_memory()
@@ -1776,7 +2396,7 @@ with tab_upload:
                 raw_bytes = f.read()
                 try:
                     compress_and_save_image(
-                        raw_bytes, dest_path, max_dimension=max_img_dim, quality=70
+                        raw_bytes, dest_path, max_dimension=max_img_dim, quality=78
                     )
                     new_count += 1
                 except Exception as err:
@@ -2000,9 +2620,17 @@ with tab_history:
         results = curr_task.get("results", [])
         if results:
             st.write("---")
-            st.write(
-                "### 📊 今日動火作業彙整表 (雙擊儲存格即可修改校對，第一次修改即會立即記憶並同步船段圖)："
-            )
+            col_tbl_hdr, col_tbl_learn = st.columns([3, 1.3])
+            with col_tbl_hdr:
+                st.write(
+                    "### 📊 今日動火作業彙整表 (雙擊儲存格即可修改校對，第一次修改即會立即永久記憶並同步船段圖)："
+                )
+            with col_tbl_learn:
+                learn_all_clicked = st.button(
+                    "🧠 一鍵記憶全表「廠商 ↔ 人員」班底",
+                    use_container_width=True,
+                    help="確認表格內容皆正確後點擊，可一次將整份表格每一列的『廠商 ↔ 動火員/監火員』配對永久存入 AI 記憶庫！",
+                )
 
             base_key = f"editor_base_{selected_task_id}"
             saved_key = f"editor_saved_{selected_task_id}"
@@ -2056,6 +2684,15 @@ with tab_history:
                 edited_df.to_dict(orient="records"), TABLE_COLUMNS
             )
 
+            if learn_all_clicked:
+                added_pairs = learn_full_table_crews(records_list)
+                st.toast(
+                    f"🤝 已將全表廠商與人員固定班底永久寫入 AI 記憶（新增 {added_pairs} 筆配對）！",
+                    icon="🧠",
+                )
+                time.sleep(0.3)
+                st.rerun()
+
             # ------------------------------------------------------------------
             # 📌 自動生成動火管制船段圖 (即時響應同步)
             # ------------------------------------------------------------------
@@ -2108,10 +2745,11 @@ with tab_history:
                         buf_pptx_btn = generate_hotwork_pptx(
                             records=records_list, custom_date=custom_date_input
                         )
+                        ppt_dl_name = get_ppt_filename()
                         st.download_button(
-                            label="📊 一鍵生成 PPT 簡報檔 (.pptx)",
+                            label=f"📊 一鍵生成 PPT 簡報檔 ({ppt_dl_name})",
                             data=buf_pptx_btn.getvalue(),
-                            file_name=f"中信造船專案動火管制表_{selected_task_id}.pptx",
+                            file_name=ppt_dl_name,
                             mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
                             type="primary",
                             use_container_width=True,
@@ -2164,10 +2802,11 @@ with tab_history:
                     buf_pptx_exp = generate_hotwork_pptx(
                         records=records_list, custom_date=custom_date_input
                     )
+                    ppt_dl_name_exp = get_ppt_filename()
                     col_dl4.download_button(
                         label="📈 下載 PPT 簡報 (.pptx)",
                         data=buf_pptx_exp.getvalue(),
-                        file_name=f"中信造船專案動火管制表_{selected_task_id}.pptx",
+                        file_name=ppt_dl_name_exp,
                         mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
                         use_container_width=True,
                     )
