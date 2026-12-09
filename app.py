@@ -53,20 +53,20 @@ def get_taiwan_now() -> datetime:
     return datetime.now(TW_TZ)
 
 
-# 高精準與極速兼備之最新模型清單 (支援無縫降級備援)
+# 高精準與極速兼備之最新模型清單 (預設 3.6-flash MINIMAL 極速高精準模式，遇限速 0.1 秒無縫切換 3.5-flash-lite)
 SAFE_MODELS = [
-    "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
+    "gemini-3.8-flash",
 ]
 MODEL_LABELS = {
-    "gemini-3.8-flash": "🚀 gemini-3.8-flash（推薦：最新高精準手寫辨識 + 低延遲）",
-    "gemini-3.6-flash": "⚡ gemini-3.6-flash（高速高精準平衡版）",
-    "gemini-3.5-flash-lite": "💨 gemini-3.5-flash-lite（極速輕量・超高免費額度）",
-    "gemini-flash-lite-latest": "🔄 gemini-flash-lite-latest（自動最新輕量版）",
+    "gemini-3.6-flash": "⚡ gemini-3.6-flash（推薦：高精準手寫辨識 + 15秒內極速完成）",
+    "gemini-3.5-flash-lite": "💨 gemini-3.5-flash-lite（超極速 10秒內・超高配額零限速）",
+    "gemini-flash-lite-latest": "🔄 gemini-flash-lite-latest（自動最新極速輕量版）",
+    "gemini-3.8-flash": "🧠 gemini-3.8-flash（深度推理高精準版・耗時較長約 25~45 秒）",
 }
-DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_MODEL = "gemini-3.6-flash"
 
 # 頁面配置
 st.set_page_config(
@@ -1690,30 +1690,52 @@ def ensure_valid_model(model_name: str) -> str:
     return s
 
 
+def create_fast_genai_client(api_key: str, timeout_ms: int = 28000) -> genai.Client:
+    """
+    建立獨立線程安全且『零隱藏重試卡頓』之 Gemini Client：
+    - 預設 SDK 遇 429 限速會在底層自動睡眠重試 5 次（最長卡死 300 秒）才拋出例外；
+      此處強制設為 attempts=1 與 28 秒硬上限，遇限速或忙碌 0.1 秒內立即無縫切換下一模型！
+    """
+    http_opts = types.HttpOptions(
+        timeout=timeout_ms,
+        retry_options=types.HttpRetryOptions(attempts=1),
+    )
+    return genai.Client(api_key=api_key.strip(), http_options=http_opts)
+
+
+_NO_THINKING_MODELS: set = set()
+
+
 def call_gemini_ocr(client: genai.Client, model_name: str, contents: list):
     """
-    針對不同世代模型自動套用最佳極速參數：
-    - 對 gemini-3.8-flash / 3.6-flash 啟用 thinking_level='LOW'（兼具高精準視覺推論與極速低延遲）。
-    - 若端點不支援 thinking_config 參數，自動無縫退回標準設定重試。
+    針對不同模型套用最速低延遲參數：
+    - gemini-3.6-flash / 3.5-flash* 採用 thinking_level='MINIMAL'（保留高精準視覺能力、省去冗長思考時間）。
+    - gemini-3.8-flash 採用 thinking_level='LOW'（3.8 最低支援等級）。
+    - 若模型不接受 thinking_config，自動記憶並立即改用標準極速設定。
     """
-    use_low_thinking = (
-        any(tag in model_name for tag in ("3.8-flash", "3.6-flash"))
-        and "lite" not in model_name
-    )
-    if use_low_thinking:
-        try:
-            cfg_fast = types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-                thinking_config=types.ThinkingConfig(thinking_level="LOW"),
-            )
-            return client.models.generate_content(
-                model=model_name, contents=contents, config=cfg_fast
-            )
-        except Exception as e:
-            err_l = str(e).lower()
-            if "thinking" not in err_l and "invalid_argument" not in err_l and "400" not in err_l:
-                raise
+    if model_name not in _NO_THINKING_MODELS:
+        t_level = None
+        if "3.8-flash" in model_name:
+            t_level = "LOW"
+        elif any(tag in model_name for tag in ("3.6-flash", "3.5-flash")):
+            t_level = "MINIMAL"
+
+        if t_level:
+            try:
+                cfg_fast = types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                    thinking_config=types.ThinkingConfig(thinking_level=t_level),
+                )
+                return client.models.generate_content(
+                    model=model_name, contents=contents, config=cfg_fast
+                )
+            except Exception as e:
+                err_l = str(e).lower()
+                if any(k in err_l for k in ("thinking", "invalid_argument", "400")):
+                    _NO_THINKING_MODELS.add(model_name)
+                else:
+                    raise
 
     cfg_std = types.GenerateContentConfig(
         response_mime_type="application/json",
@@ -1724,11 +1746,11 @@ def call_gemini_ocr(client: genai.Client, model_name: str, contents: list):
     )
 
 
-def _format_ocr_item(item: dict, fallback_fname: str) -> Dict[str, str]:
-    sub_fname = item.get("filename") or fallback_fname or "未知檔名"
+def _format_ocr_item(item: dict, real_fname: str) -> Dict[str, str]:
+    """格式化單筆辨識結果，並強制鎖定真實照片檔名，杜絕模型改寫副檔名導致漏張。"""
     v_clean = clean_vendor_name(item.get("vendor", item.get("申請廠商", "")))
     return {
-        "照片檔名": sub_fname,
+        "照片檔名": real_fname,
         "專案名稱": normalize_project_name(
             item.get("project", item.get("專案名稱", ""))
         ),
@@ -1755,7 +1777,7 @@ def _format_ocr_item(item: dict, fallback_fname: str) -> Dict[str, str]:
 
 
 # ------------------------------------------------------------------
-# 📌 單張照片備援快速解析 (僅在整批偶發遺漏時啟動)
+# 📌 單張照片備援快速解析 (僅在整批偶發遺漏單張時啟動)
 # ------------------------------------------------------------------
 def process_single_image_ocr(
     client: genai.Client,
@@ -1763,6 +1785,7 @@ def process_single_image_ocr(
     base_prompt: str,
     fpath: str,
     fname: str,
+    disabled_models: set = None,
 ) -> Dict[str, Any]:
     if not os.path.exists(fpath):
         return {
@@ -1780,15 +1803,19 @@ def process_single_image_ocr(
 
     single_prompt = (
         base_prompt
-        + f"\n\n目前輸入僅包含 1 張照片，檔名為【{fname}】。請輸出包含此照片資料的 JSON 物件。"
+        + f"\n\n目前輸入僅包含 1 張照片（index=0，檔名為【{fname}】）。請輸出包含此照片資料的 JSON 陣列（長度為 1）。"
     )
     contents = [
         single_prompt,
-        f"【照片檔名: {fname}】",
+        f"【第 1 張照片 | index=0 | 檔名: {fname}】",
         types.Part.from_bytes(data=c_bytes, mime_type="image/jpeg"),
     ]
 
-    for m in candidate_models:
+    active_candidates = [
+        m for m in candidate_models if not disabled_models or m not in disabled_models
+    ] or candidate_models
+
+    for m in active_candidates:
         try:
             response = call_gemini_ocr(client, m, contents)
             if response and response.text:
@@ -1801,10 +1828,16 @@ def process_single_image_ocr(
                 elif isinstance(data_obj, dict):
                     item = data_obj
                 else:
-                    item = {}
+                    item = None
 
-                return _format_ocr_item(item, fname)
-        except Exception:
+                if isinstance(item, dict):
+                    return _format_ocr_item(item, fname)
+        except Exception as e:
+            err_l = str(e).lower()
+            if disabled_models is not None and any(
+                k in err_l for k in ("429", "resource_exhausted", "404", "not_found", "403", "permission_denied")
+            ):
+                disabled_models.add(m)
             continue
 
     return {
@@ -1819,7 +1852,7 @@ def process_single_image_ocr(
 
 
 # ------------------------------------------------------------------
-# 📌 後台獨立線程 worker：負責執行 Gemini API 辨識 (雙批次平行極速架構)
+# 📌 後台獨立線程 worker：負責執行 Gemini API 辨識 (多線程微批次平行極速架構)
 # ------------------------------------------------------------------
 def run_background_ocr_task(
     task_id: str,
@@ -1837,9 +1870,20 @@ def run_background_ocr_task(
 
     filenames = task_data.get("filenames", [])
     total_files = len(filenames)
-    total_batches = math.ceil(total_files / batch_size)
+    if total_files == 0:
+        task_data["status"] = "completed"
+        task_data["msg"] = "無待辨識照片"
+        task_data["progress_pct"] = 1.0
+        save_task_status(task_id, task_data)
+        return
 
-    client = genai.Client(api_key=key_str.strip())
+    # 智慧微批次切分：平行模式下單次請求自動限制最多 4 張照片，
+    # 徹底避免單批塞入 8 張以上導致模型輸出過長漏張或單次等待逾時！
+    if inter_batch_delay == 0:
+        eff_batch_size = min(max(1, batch_size), 4)
+    else:
+        eff_batch_size = min(max(1, batch_size), 6)
+    total_batches = math.ceil(total_files / eff_batch_size)
 
     primary_model = ensure_valid_model(model_name)
     candidate_models = [primary_model] + [
@@ -1908,8 +1952,9 @@ def run_background_ocr_task(
             )
 
     prompt = f"""你是造船廠安全管理專家。請辨識傳入的照片中『動火工作安全許可申請表』的手寫文字。
-請為傳入的每張照片提取資訊，並輸出 JSON 陣列 (每張照片一個物件，嚴格依照傳入照片順序)：
-- "filename": 照片檔名 (請對應傳入檔名)
+請為傳入的『每一張』照片提取資訊（傳入幾張就必須輸出幾個物件，絕對不可遺漏任何一張！），並輸出 JSON 陣列：
+- "index": 照片對應序號 (整數 0, 1, 2...，嚴格對應輸入標記之 index)
+- "filename": 照片檔名 (請原樣對應傳入檔名)
 - "project": 專案名稱 (造船專案代號，限定為 "J418" 或 "J419")
 - "vendor": 申請廠商名稱 (重要：請以以下廠商為首要辨識目標：{vendors_prompt_str}。若為其他廠商亦可。請務必去除『工程行』、『有限公司』、『公司』等後綴，只保留核心名字)
 - "location": 動火位置 (重要規則：
@@ -1953,102 +1998,230 @@ def run_background_ocr_task(
     start_time = time.time()
     task_data["status"] = "processing"
     task_data["progress_pct"] = 0.05
-    task_data["msg"] = f"⚡ 正在平行極速辨識 {total_files} 張照片（模型: {primary_model}）..."
+    task_data["msg"] = (
+        f"⚡ 正在啟動 {total_batches} 組微批次極速平行辨識（共 {total_files} 張照片，模型: {primary_model}）..."
+    )
     save_task_status(task_id, task_data)
 
-    auth_error_holder: List[str] = []
+    # 跨線程熔斷器：一旦某模型回傳 429 限速 / 403 無權限 / 404 不存在，其他線程立即跳過該模型，絕不重複卡頓！
+    disabled_models: set = set()
+    hard_auth_errors: List[str] = []
+    any_api_succeeded = threading.Event()
     progress_lock = threading.Lock()
     completed_files = 0
     results_by_batch: Dict[int, List[Dict[str, str]]] = {}
 
+    def _match_items_to_files(
+        data_list: list, batch_files: List[str]
+    ) -> Dict[int, Dict[str, str]]:
+        """將模型回傳之 JSON 陣列以 1 對 1 精準對齊至真實照片索引，杜絕漏張與檔名錯位。"""
+        matched: Dict[int, Dict[str, str]] = {}
+        n_b = len(batch_files)
+        fname_to_idx = {fn: i for i, fn in enumerate(batch_files)}
+        stem_to_idx = {}
+        for i, fn in enumerate(batch_files):
+            st_l = os.path.splitext(fn)[0].lower()
+            stem_to_idx.setdefault(st_l, []).append(i)
+
+        unmatched_items = []
+        for pos_i, item in enumerate(data_list):
+            if not isinstance(item, dict):
+                continue
+            target_i = None
+            raw_idx = item.get("index")
+            if isinstance(raw_idx, int) and 0 <= raw_idx < n_b and raw_idx not in matched:
+                target_i = raw_idx
+            elif isinstance(raw_idx, str) and raw_idx.isdigit():
+                ri = int(raw_idx)
+                if 0 <= ri < n_b and ri not in matched:
+                    target_i = ri
+
+            if target_i is None:
+                ret_fn = str(item.get("filename", "")).strip()
+                if ret_fn in fname_to_idx and fname_to_idx[ret_fn] not in matched:
+                    target_i = fname_to_idx[ret_fn]
+                elif ret_fn:
+                    ret_stem = os.path.splitext(os.path.basename(ret_fn))[0].lower()
+                    cands = [
+                        ci for ci in stem_to_idx.get(ret_stem, []) if ci not in matched
+                    ]
+                    if len(cands) == 1:
+                        target_i = cands[0]
+
+            if target_i is not None:
+                matched[target_i] = _format_ocr_item(item, batch_files[target_i])
+            else:
+                unmatched_items.append((pos_i, item))
+
+        # 若仍有未對應上 index/檔名的物件，且整體數量相符，依序填入剩餘空位
+        if unmatched_items and len(data_list) == n_b:
+            for pos_i, item in unmatched_items:
+                if 0 <= pos_i < n_b and pos_i not in matched:
+                    matched[pos_i] = _format_ocr_item(item, batch_files[pos_i])
+
+        return matched
+
     def _run_one_batch(b_idx: int) -> Tuple[int, List[Dict[str, str]]]:
-        start_idx = b_idx * batch_size
-        end_idx = min(start_idx + batch_size, total_files)
+        start_idx = b_idx * eff_batch_size
+        end_idx = min(start_idx + eff_batch_size, total_files)
         batch_filenames = filenames[start_idx:end_idx]
 
-        contents = [prompt]
-        batch_files_objs = []
-        for fname in batch_filenames:
+        # 每個線程擁有專屬獨立之零重試卡頓 Client，完全避免多線程共用連線池競爭或異常中斷
+        local_client = create_fast_genai_client(key_str, timeout_ms=28000)
+
+        batch_prompt = (
+            prompt
+            + f"\n\n本批次共傳入 {len(batch_filenames)} 張照片（index 為 0 到 {len(batch_filenames) - 1}），請務必回傳剛好 {len(batch_filenames)} 筆 JSON 物件！"
+        )
+        contents = [batch_prompt]
+        batch_files_objs: List[str] = []
+        missing_on_disk: set = set()
+
+        for local_i, fname in enumerate(batch_filenames):
             fpath = os.path.join(img_folder, fname)
             if os.path.exists(fpath):
                 with open(fpath, "rb") as f_img:
                     c_bytes = f_img.read()
-                contents.append(f"【照片檔名: {fname}】")
+                contents.append(
+                    f"【第 {local_i + 1} 張照片 | index={local_i} | 檔名: {fname}】"
+                )
                 contents.append(
                     types.Part.from_bytes(data=c_bytes, mime_type="image/jpeg")
                 )
                 batch_files_objs.append(fname)
+            else:
+                batch_files_objs.append(fname)
+                missing_on_disk.add(local_i)
 
-        batch_results: List[Dict[str, str]] = []
-        batch_success = False
+        matched_map: Dict[int, Dict[str, str]] = {}
+        for mi in missing_on_disk:
+            matched_map[mi] = {
+                "照片檔名": batch_files_objs[mi],
+                "專案名稱": "辨識失敗",
+                "申請廠商": "檔案不存在",
+                "動火位置": "",
+                "動火人員": "",
+                "監火人員": "",
+                "滅火器類型": "無",
+            }
 
-        for active_model in candidate_models:
-            if auth_error_holder:
-                return b_idx, []
-            try:
-                response = call_gemini_ocr(client, active_model, contents)
-                if response and response.text:
-                    clean_text = (
-                        response.text.replace("```json", "")
-                        .replace("```", "")
-                        .strip()
-                    )
-                    data_list = json.loads(clean_text)
-                    if isinstance(data_list, list):
-                        for idx_sub, item in enumerate(data_list):
-                            fb_name = (
-                                batch_files_objs[idx_sub]
-                                if idx_sub < len(batch_files_objs)
-                                else "未知檔名"
+        if len(missing_on_disk) < len(batch_files_objs):
+            active_models = [
+                m for m in candidate_models if m not in disabled_models
+            ] or candidate_models
+
+            for active_model in active_models:
+                try:
+                    response = call_gemini_ocr(local_client, active_model, contents)
+                    if response and response.text:
+                        any_api_succeeded.set()
+                        clean_text = (
+                            response.text.replace("```json", "")
+                            .replace("```", "")
+                            .strip()
+                        )
+                        data_obj = json.loads(clean_text)
+                        data_list = (
+                            data_obj
+                            if isinstance(data_obj, list)
+                            else ([data_obj] if isinstance(data_obj, dict) else [])
+                        )
+                        if data_list:
+                            parsed_map = _match_items_to_files(
+                                data_list, batch_files_objs
                             )
-                            batch_results.append(_format_ocr_item(item, fb_name))
-                        batch_success = True
+                            matched_map.update(parsed_map)
+                            break
+                except Exception as e:
+                    err_str = str(e).lower()
+                    # 僅針對確定是金鑰無效 (401 / API_KEY_INVALID) 記錄金鑰錯誤；
+                    # 若為單一模型無權限 (403) 或限速 (429) 或不存在 (404)，熔斷該模型並立即換下一模型，絕不丟棄本批照片！
+                    if any(
+                        kw in err_str
+                        for kw in (
+                            "401",
+                            "unauthenticated",
+                            "api key not valid",
+                            "api_key_invalid",
+                        )
+                    ):
+                        hard_auth_errors.append(str(e))
                         break
-            except Exception as e:
-                err_str = str(e).lower()
-                if any(
-                    kw in err_str
-                    for kw in [
-                        "401",
-                        "unauthenticated",
-                        "api key not valid",
-                        "api_key_invalid",
-                        "permission_denied",
-                        "403",
-                    ]
-                ):
-                    auth_error_holder.append(str(e))
-                    return b_idx, []
-                continue
+                    if any(
+                        kw in err_str
+                        for kw in (
+                            "429",
+                            "resource_exhausted",
+                            "404",
+                            "not_found",
+                            "403",
+                            "permission_denied",
+                            "503",
+                            "timeout",
+                        )
+                    ):
+                        disabled_models.add(active_model)
+                    continue
 
-        if not batch_success or len(batch_results) < len(batch_files_objs):
-            already_done = {r.get("照片檔名") for r in batch_results}
-            for fname in batch_files_objs:
-                if fname not in already_done:
-                    fpath = os.path.join(img_folder, fname)
-                    res_single = process_single_image_ocr(
-                        client=client,
-                        candidate_models=candidate_models,
-                        base_prompt=prompt,
-                        fpath=fpath,
-                        fname=fname,
-                    )
-                    batch_results.append(res_single)
+        # 逐張清點：確保本批每一張照片 100% 都有結果，絕不少於傳入張數！
+        final_batch_rows: List[Dict[str, str]] = []
+        for local_i, real_fname in enumerate(batch_files_objs):
+            if local_i in matched_map:
+                final_batch_rows.append(matched_map[local_i])
+            elif hard_auth_errors and not any_api_succeeded.is_set():
+                final_batch_rows.append({
+                    "照片檔名": real_fname,
+                    "專案名稱": "辨識失敗",
+                    "申請廠商": "API金鑰無效",
+                    "動火位置": "",
+                    "動火人員": "",
+                    "監火人員": "",
+                    "滅火器類型": "無",
+                })
+            else:
+                fpath = os.path.join(img_folder, real_fname)
+                res_single = process_single_image_ocr(
+                    client=local_client,
+                    candidate_models=candidate_models,
+                    base_prompt=prompt,
+                    fpath=fpath,
+                    fname=real_fname,
+                    disabled_models=disabled_models,
+                )
+                if res_single.get("專案名稱") != "辨識失敗":
+                    any_api_succeeded.set()
+                final_batch_rows.append(res_single)
 
-        return b_idx, batch_results
+        return b_idx, final_batch_rows
 
-    # 若間隔設為 0 秒，啟用雙線程平行批次請求，14 張照片（2 批）同時送出，時間直接減半！
+    # 間隔 0 秒時啟用最高 4 線程微批次平行加速（例如 16 張照片 = 4 批 × 4 張同時並行，約 10~18 秒全數完成！）
     if inter_batch_delay == 0 and total_batches > 1:
-        max_workers = min(2, total_batches)
+        max_workers = min(4, total_batches)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = {
                 pool.submit(_run_one_batch, b_idx): b_idx
                 for b_idx in range(total_batches)
             }
             for fut in as_completed(futures):
-                b_idx, b_res = fut.result()
-                if auth_error_holder:
-                    break
+                b_idx = futures[fut]
+                try:
+                    _, b_res = fut.result()
+                except Exception as exc:
+                    # 即使極端系統異常亦保底補齊該批所有檔名列，絕不漏掉任何一張照片
+                    s_i = b_idx * eff_batch_size
+                    e_i = min(s_i + eff_batch_size, total_files)
+                    b_res = [
+                        {
+                            "照片檔名": fn,
+                            "專案名稱": "辨識失敗",
+                            "申請廠商": f"批次異常:{type(exc).__name__}",
+                            "動火位置": "",
+                            "動火人員": "",
+                            "監火人員": "",
+                            "滅火器類型": "無",
+                        }
+                        for fn in filenames[s_i:e_i]
+                    ]
                 with progress_lock:
                     results_by_batch[b_idx] = b_res
                     completed_files += len(b_res)
@@ -2066,9 +2239,23 @@ def run_background_ocr_task(
                     save_task_status(task_id, task_data)
     else:
         for b_idx in range(total_batches):
-            _, b_res = _run_one_batch(b_idx)
-            if auth_error_holder:
-                break
+            try:
+                _, b_res = _run_one_batch(b_idx)
+            except Exception as exc:
+                s_i = b_idx * eff_batch_size
+                e_i = min(s_i + eff_batch_size, total_files)
+                b_res = [
+                    {
+                        "照片檔名": fn,
+                        "專案名稱": "辨識失敗",
+                        "申請廠商": f"批次異常:{type(exc).__name__}",
+                        "動火位置": "",
+                        "動火人員": "",
+                        "監火人員": "",
+                        "滅火器類型": "無",
+                    }
+                    for fn in filenames[s_i:e_i]
+                ]
             results_by_batch[b_idx] = b_res
             completed_files += len(b_res)
             ordered_partial = []
@@ -2086,10 +2273,10 @@ def run_background_ocr_task(
             if b_idx < total_batches - 1 and inter_batch_delay > 0:
                 time.sleep(inter_batch_delay)
 
-    if auth_error_holder:
+    if hard_auth_errors and not any_api_succeeded.is_set():
         task_data["status"] = "error"
         task_data["msg"] = (
-            f"❌ API Key 金鑰無效或未授權！請檢查 API Key: {auth_error_holder[0]}"
+            f"❌ API Key 金鑰無效或未授權！請檢查 API Key: {hard_auth_errors[0]}"
         )
         save_task_status(task_id, task_data)
         return
@@ -2102,7 +2289,7 @@ def run_background_ocr_task(
     task_data["results"] = all_results
     task_data["status"] = "completed"
     task_data["msg"] = (
-        f"🎉 辨識完成！共處理 {total_files} 張照片，耗時 {elapsed_total:.1f} 秒"
+        f"🎉 辨識完成！共處理 {len(all_results)} / {total_files} 張照片，耗時 {elapsed_total:.1f} 秒"
     )
     task_data["progress_pct"] = 1.0
     task_data["stats"]["elapsed"] = elapsed_total
@@ -2145,31 +2332,31 @@ model_choice = st.sidebar.selectbox(
     SAFE_MODELS,
     index=0,
     format_func=lambda m: MODEL_LABELS.get(m, m),
-    help="預設採用最新 gemini-3.8-flash 搭配低延遲模式，手寫字跡辨識精準度大幅超越 Lite 版；若遇流量限制亦會自動無縫切換備援模型！",
+    help="預設採用 gemini-3.6-flash (MINIMAL 極速模式)，兼具高精準手寫辨識與 15 秒內極速完成；遇限速會於 0.1 秒內無縫切換 3.5-flash-lite，絕不卡頓 300 秒！",
 )
 
 st.sidebar.markdown("---")
 st.sidebar.header("⚙️ 效能與流量優化參數")
 
 batch_size = st.sidebar.slider(
-    "📦 批次打包數量 (張/次):",
+    "📦 單批打包張數 (平行模式下自動最佳化為 ≤4 張/批):",
     1,
-    14,
-    7,
-    help="建議 7 張/次，搭配 0 秒平行模式，14 張相片雙批次同時送出僅需約 5 秒完成",
+    8,
+    4,
+    help="建議維持 4 張/批！16 張照片會自動拆為 4 組平行送出，約 10~18 秒內 16 張全數完成且絕不漏張。",
 )
 inter_batch_delay = st.sidebar.slider(
-    "⏱️ 批次間隔冷卻 (秒，設 0 啟用雙線程平行加速):",
+    "⏱️ 批次間隔冷卻 (秒，設 0 啟用 4 線程平行加速):",
     0,
     5,
     0,
-    help="設為 0 秒時會啟用雙批次平行辨識，速度最快；若使用免費版配額較緊可調為 1 秒",
+    help="設為 0 秒時會啟用最高 4 線程微批次平行辨識，速度最快！",
 )
 max_img_dim = st.sidebar.select_slider(
     "📐 圖片極限解析度 (px):",
-    options=[640, 768, 1024, 1280],
-    value=1024,
-    help="1024px 可大幅提升潦草手寫筆畫與印章清晰度，每張壓縮後仍僅約 90KB，兼顧高精準與極速傳輸",
+    options=[640, 768, 960, 1024, 1280],
+    value=960,
+    help="960px 兼顧手寫字跡高清晰度與每張約 75KB 超極速傳輸",
 )
 
 if st.sidebar.button("🔍 測試 API 金鑰連線"):
@@ -2177,7 +2364,7 @@ if st.sidebar.button("🔍 測試 API 金鑰連線"):
         st.sidebar.error("❌ 請先填入正確的 API Key！")
     else:
         try:
-            client = genai.Client(api_key=clean_key)
+            client = create_fast_genai_client(clean_key, timeout_ms=15000)
             active_model = ensure_valid_model(model_choice)
             res = client.models.generate_content(
                 model=active_model, contents="Hello"
@@ -2530,25 +2717,40 @@ with tab_upload:
         key=f"file_uploader_{st.session_state['uploader_key']}",
     )
 
-    # 當選取相片時：立即一張一張壓縮並寫入磁碟暫存區，隨後立即釋放 RAM，確保伺服器永不崩潰
+    # 當選取相片時：立即一張一張壓縮並寫入磁碟暫存區，隨後立即釋放 RAM，且防範手機同名檔案互相覆蓋漏張
+    staged_sigs: set = st.session_state.setdefault("staged_upload_sigs", set())
+    valid_img_exts = (".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp")
+
     if new_uploads:
         new_count = 0
-        for f in new_uploads:
-            # 依檔名儲存，避免重複
-            dest_name = f.name
+        for idx_up, f in enumerate(new_uploads):
+            file_sig = (f.name, getattr(f, "size", idx_up))
+            if file_sig in staged_sigs:
+                continue
+
+            base_stem, base_ext = os.path.splitext(f.name)
+            if base_ext.lower() not in valid_img_exts:
+                base_ext = ".jpg"
+            dest_name = f"{base_stem}{base_ext}"
             dest_path = os.path.join(current_staging_dir, dest_name)
-            if not os.path.exists(dest_path):
-                raw_bytes = f.read()
-                try:
-                    compress_and_save_image(
-                        raw_bytes, dest_path, max_dimension=max_img_dim, quality=78
-                    )
-                    new_count += 1
-                except Exception as err:
-                    st.error(f"⚠️ 照片 {f.name} 處理異常: {err}")
-                finally:
-                    del raw_bytes
-                    gc.collect()
+            dup_counter = 2
+            while os.path.exists(dest_path):
+                dest_name = f"{base_stem}_{dup_counter}{base_ext}"
+                dest_path = os.path.join(current_staging_dir, dest_name)
+                dup_counter += 1
+
+            raw_bytes = f.read()
+            try:
+                compress_and_save_image(
+                    raw_bytes, dest_path, max_dimension=max_img_dim, quality=76
+                )
+                staged_sigs.add(file_sig)
+                new_count += 1
+            except Exception as err:
+                st.error(f"⚠️ 照片 {f.name} 處理異常: {err}")
+            finally:
+                del raw_bytes
+                gc.collect()
 
         if new_count > 0:
             st.toast(f"✅ 成功追加 {new_count} 張相片至待辨識清單！", icon="📸")
@@ -2557,7 +2759,7 @@ with tab_upload:
     staged_filenames = [
         fn
         for fn in os.listdir(current_staging_dir)
-        if fn.lower().endswith((".jpg", ".jpeg", ".png", ".heic"))
+        if fn.lower().endswith(valid_img_exts)
     ]
     staged_filenames.sort()
     buffer_count = len(staged_filenames)
@@ -2578,6 +2780,7 @@ with tab_upload:
             if st.button("🗑️ 清空所有暫存相片", use_container_width=True):
                 shutil.rmtree(current_staging_dir, ignore_errors=True)
                 os.makedirs(current_staging_dir, exist_ok=True)
+                st.session_state["staged_upload_sigs"] = set()
                 st.session_state["uploader_key"] += 1
                 st.rerun()
 
@@ -2650,12 +2853,13 @@ with tab_upload:
                 t.start()
 
                 # 重設上傳組件以釋放前端快取
+                st.session_state["staged_upload_sigs"] = set()
                 st.session_state["uploader_key"] += 1
                 st.session_state["active_task_id"] = task_id
 
                 st.success(f"🎉 任務已於伺服器背景啟動！(任務編號: `{task_id}`)")
                 st.info(
-                    "💡 **手機貼心提示**：辨識正在伺服器背景高速執行（14張照片僅需約 10 秒）。您現在可以**切換到『檢視背景辨識任務』分頁**查看即時進度與成果！"
+                    "💡 **手機貼心提示**：辨識正在伺服器背景 4 線程平行極速執行（16 張照片約 10~20 秒內完成）。您現在可以**切換到『檢視背景辨識任務』分頁**查看即時進度與成果！"
                 )
     else:
         st.info("👆 請於上方選取照片，選取後可一鍵啟動高速背景辨識。")
@@ -2765,35 +2969,33 @@ with tab_history:
         results = curr_task.get("results", [])
         if results:
             st.write("---")
-            col_tbl_hdr, col_tbl_learn = st.columns([3, 1.3])
-            with col_tbl_hdr:
-                st.write(
-                    "### 📊 今日動火作業彙整表 (雙擊儲存格即可修改校對，第一次修改即會立即永久記憶並同步船段圖)："
-                )
-            with col_tbl_learn:
-                learn_all_clicked = st.button(
-                    "🧠 一鍵記憶全表「廠商 ↔ 人員」班底",
-                    use_container_width=True,
-                    help="確認表格內容皆正確後點擊，可一次將整份表格每一列的『廠商 ↔ 動火員/監火員』配對永久存入 AI 記憶庫！",
-                )
+            # 標題獨立滿版一列，讓表格右上角原生的「放大全螢幕 / 搜尋」浮動工具列完全淨空不誤觸！
+            st.write(
+                "### 📊 今日動火作業彙整表 (雙擊儲存格即可修改校對，第一次修改即會立即永久記憶並同步船段圖)："
+            )
 
             base_key = f"editor_base_{selected_task_id}"
             saved_key = f"editor_saved_{selected_task_id}"
             prev_delta_key = f"editor_prev_delta_{selected_task_id}"
             status_key = f"editor_status_{selected_task_id}"
+            src_len_key = f"editor_src_len_{selected_task_id}"
             ver_key = f"editor_ver_{selected_task_id}"
 
-            # 僅於首次載入該任務、切換不同任務、或任務剛從處理中轉為完成時初始化基準表格，
-            # 確保使用者在同一任務編輯過程中傳入 st.data_editor 的基底 DataFrame 永遠穩定不重置，
-            # 且切換任務再切回時會載入已存檔之最新修改內容。
+            # 首次載入、切換任務、處理中照片數增加、或剛轉為完成時重新同步完整資料，
+            # 確保平行辨識過程中刷新或完成時永遠顯示全部張數（如 16 張全數呈現，絕不卡在半途 8 張）
             switched_task = (
                 st.session_state.get("_last_rendered_editor_task_id")
                 != selected_task_id
+            )
+            processing_grew = (
+                status_str != "completed"
+                and len(results) != st.session_state.get(src_len_key, -1)
             )
             need_init = (
                 switched_task
                 or base_key not in st.session_state
                 or st.session_state.get(status_key) != status_str
+                or processing_grew
                 or (len(results) > 0 and len(st.session_state.get(base_key, [])) == 0)
             )
             if need_init:
@@ -2806,6 +3008,7 @@ with tab_history:
                     "deleted_rows": [],
                 }
                 st.session_state[status_key] = status_str
+                st.session_state[src_len_key] = len(norm_results)
                 st.session_state[ver_key] = st.session_state.get(ver_key, 0) + 1
                 st.session_state["_last_rendered_editor_task_id"] = selected_task_id
 
@@ -2828,6 +3031,19 @@ with tab_history:
             records_list = normalize_table_records(
                 edited_df.to_dict(orient="records"), TABLE_COLUMNS
             )
+
+            # 將「一鍵記憶全表班底」移至表格左下方獨立區塊，遠離表格右上角放大按鈕，徹底杜絕誤觸！
+            col_learn_left, col_learn_hint = st.columns([1.4, 2.6])
+            with col_learn_left:
+                learn_all_clicked = st.button(
+                    "🧠 一鍵記憶全表「廠商 ↔ 人員」班底",
+                    use_container_width=True,
+                    help="確認表格內容皆正確後點擊，可一次將整份表格每一列的『廠商 ↔ 動火員/監火員』配對永久存入 AI 記憶庫！",
+                )
+            with col_learn_hint:
+                st.caption(
+                    "💡 提示：單格修改已會自動記憶；整表檢查無誤後可點左側按鈕一次將全表廠商與人員配對存入記憶庫。"
+                )
 
             if learn_all_clicked:
                 added_pairs = learn_full_table_crews(records_list)
